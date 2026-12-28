@@ -1,4 +1,4 @@
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ RUN pnpm install --frozen-lockfile --filter @arh/server
 COPY packages/server ./packages/server
 RUN pnpm --filter @arh/server deploy --legacy /out
 
-FROM node:20-alpine
+FROM node:24-alpine
 
 # 运行阶段不包含 python3/make/g++ 编译工具链，仅安装轻量降权工具 su-exec
 RUN apk add --no-cache su-exec

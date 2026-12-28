@@ -22,6 +22,13 @@ async function freshApp() {
 }
 
 describe('oauth routes', { concurrency: false }, () => {
+test('未登录时 /auth/me 返回 200 null,不打 401', async () => {
+  const app = await freshApp()
+  const me = await app.inject({ method: 'GET', url: '/api/auth/me' })
+  assert.equal(me.statusCode, 200)
+  assert.equal(me.body, 'null')
+})
+
 test('没配 Google 凭证时 /auth/google 返回 503', async () => {
   delete process.env.GOOGLE_CLIENT_ID
   delete process.env.GOOGLE_CLIENT_SECRET
@@ -358,26 +365,30 @@ test('登出后旧 Cookie 在服务端立即失效(重放返回 401),重新登�
     const oldUidCookie = await loginOnce()
     const me1 = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
     assert.equal(me1.statusCode, 200)
+    assert.equal(me1.json()?.username, 'revoked-user')
 
     const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', cookies: { uid: oldUidCookie } })
     assert.equal(logout.statusCode, 200)
 
-    // 重放登出前的旧 Cookie -> 401
+    // 重放登出前的旧 Cookie -> 未登录态(200 + null)
     const replay = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
-    assert.equal(replay.statusCode, 401)
+    assert.equal(replay.statusCode, 200)
+    assert.equal(replay.json(), null)
 
-    // 重新登录签发新 session_version 的 Cookie -> 200,但旧 Cookie 依然 401
+    // 重新登录签发新 session_version 的 Cookie -> 可读用户,但旧 Cookie 依然视为未登录
     const newUidCookie = await loginOnce()
     const me2 = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: newUidCookie } })
     assert.equal(me2.statusCode, 200)
+    assert.equal(me2.json()?.username, 'revoked-user')
     const replayAgain = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
-    assert.equal(replayAgain.statusCode, 401)
+    assert.equal(replayAgain.statusCode, 200)
+    assert.equal(replayAgain.json(), null)
   } finally {
     globalThis.fetch = original
   }
 })
 
-test('过期 Cookie 与无时间戳旧格式 Cookie 一律视为未登录返回 401', async () => {
+test('过期 Cookie 与无时间戳旧格式 Cookie 一律视为未登录(返回 null)', async () => {
   const app = await freshApp()
   const user = upsertGithubUser({ githubId: 888, username: 'expiry-user', avatarUrl: null })
 
@@ -386,10 +397,10 @@ test('过期 Cookie 与无时间戳旧格式 Cookie 一律视为未登录返回 
   const wrongVerCookie = app.signCookie(`${user.id}.${Date.now() + 60_000}.99`)
   const validCookie = app.signCookie(`${user.id}.${Date.now() + 60_000}.0`)
 
-  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: expiredCookie } })).statusCode, 401)
-  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: legacyCookie } })).statusCode, 401)
-  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: wrongVerCookie } })).statusCode, 401)
-  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).statusCode, 200)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: expiredCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: legacyCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: wrongVerCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).json()?.username, 'expiry-user')
 })
 
 test('CSRF 防护:跨站/同站子域/Origin:null/错误 Referer 写请求返回 403,同源与豁免路由放行', async () => {
@@ -414,7 +425,7 @@ test('CSRF 防护:跨站/同站子域/Origin:null/错误 Referer 写请求返回
     })
     assert.equal(crossOrigin.statusCode, 403)
     assert.deepEqual(crossOrigin.json(), { error: 'csrf_rejected' })
-    assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).statusCode, 200)
+    assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).json()?.username, 'csrf-user')
 
     // 2) Origin: null -> 403
     const nullOrigin = await app.inject({
