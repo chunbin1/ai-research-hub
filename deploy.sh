@@ -26,17 +26,22 @@ if [[ ! -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
-# 生产防呆校验（过滤可能的 CRLF，绝不回显密钥值）
+# 生产防呆校验（过滤可能的 CRLF，绝不回显密钥值；兼容引号、空白与行尾注释）
 ENV_CLEAN="$(tr -d '\r' < "$ENV_FILE")"
 
-if grep -qE '^AUTH_DISABLED=true$' <<< "$ENV_CLEAN"; then
+has_nonempty_key() {
+  local key="$1"
+  grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=[[:space:]]*(\"[^\"]*[^\"[:space:]][^\"]*\"|'[^']*[^'[:space:]][^']*'|[^[:space:]\"'#]+)" <<< "$ENV_CLEAN"
+}
+
+if grep -qE '^[[:space:]]*(export[[:space:]]+)?AUTH_DISABLED[[:space:]]*=[[:space:]]*["'\'']?true["'\'']?[[:space:]]*(#.*)?$' <<< "$ENV_CLEAN"; then
   echo "✗ $ENV_FILE 中 AUTH_DISABLED=true —— 生产严禁开启，会让站点完全不设防。"
   exit 1
 fi
 
 missing=""
 for k in ZHIPU_API_KEY APP_URL COOKIE_SECRET; do
-  grep -qE "^${k}=.+" <<< "$ENV_CLEAN" || missing="$missing $k"
+  has_nonempty_key "$k" || missing="$missing $k"
 done
 if [[ -n "$missing" ]]; then
   echo "✗ $ENV_FILE 缺少必填项:$missing"
@@ -44,11 +49,11 @@ if [[ -n "$missing" ]]; then
 fi
 
 has_github=false
-if grep -qE '^GITHUB_CLIENT_ID=.+' <<< "$ENV_CLEAN" && grep -qE '^GITHUB_CLIENT_SECRET=.+' <<< "$ENV_CLEAN"; then
+if has_nonempty_key GITHUB_CLIENT_ID && has_nonempty_key GITHUB_CLIENT_SECRET; then
   has_github=true
 fi
 has_google=false
-if grep -qE '^GOOGLE_CLIENT_ID=.+' <<< "$ENV_CLEAN" && grep -qE '^GOOGLE_CLIENT_SECRET=.+' <<< "$ENV_CLEAN"; then
+if has_nonempty_key GOOGLE_CLIENT_ID && has_nonempty_key GOOGLE_CLIENT_SECRET; then
   has_google=true
 fi
 if [[ "$has_github" != "true" && "$has_google" != "true" ]]; then

@@ -31,11 +31,15 @@ jobs:
           fi
           printf '%s\n' "$ENV_PROD" | tr -d '\r' > packages/server/.env.prod
 
+          has_nonempty_key() {
+            grep -qE "^[[:space:]]*(export[[:space:]]+)?${1}[[:space:]]*=[[:space:]]*(\"[^\"]*[^\"[:space:]][^\"]*\"|'[^']*[^'[:space:]][^']*'|[^[:space:]\"'#]+)" packages/server/.env.prod
+          }
+
           # 只校验键存在,绝不回显值。缺键的话站点会以一种很难查的方式坏掉
           # (比如 COOKIE_SECRET 空 → 登录态全失效)。LLM_KEY_SECRET 为可选项(留空表示关闭 BYOK)。
           missing=""
           for k in ZHIPU_API_KEY APP_URL COOKIE_SECRET; do
-            grep -qE "^${k}=.+" packages/server/.env.prod || missing="$missing $k"
+            has_nonempty_key "$k" || missing="$missing $k"
           done
           if [ -n "$missing" ]; then
             echo "::error::.env.prod 缺少这些键:$missing"
@@ -44,11 +48,11 @@ jobs:
 
           # 至少配置一组完整的 OAuth 凭证(GitHub 或 Google)
           has_github=false
-          if grep -qE '^GITHUB_CLIENT_ID=.+' packages/server/.env.prod && grep -qE '^GITHUB_CLIENT_SECRET=.+' packages/server/.env.prod; then
+          if has_nonempty_key GITHUB_CLIENT_ID && has_nonempty_key GITHUB_CLIENT_SECRET; then
             has_github=true
           fi
           has_google=false
-          if grep -qE '^GOOGLE_CLIENT_ID=.+' packages/server/.env.prod && grep -qE '^GOOGLE_CLIENT_SECRET=.+' packages/server/.env.prod; then
+          if has_nonempty_key GOOGLE_CLIENT_ID && has_nonempty_key GOOGLE_CLIENT_SECRET; then
             has_google=true
           fi
           if [ "$has_github" != "true" ] && [ "$has_google" != "true" ]; then
@@ -57,7 +61,7 @@ jobs:
           fi
 
           # DEPLOY.md 写着「生产严禁开 AUTH_DISABLED」。写成检查,别只写在文档里。
-          if grep -qE '^AUTH_DISABLED=true$' packages/server/.env.prod; then
+          if grep -qE '^[[:space:]]*(export[[:space:]]+)?AUTH_DISABLED[[:space:]]*=[[:space:]]*["'\'']?true["'\'']?[[:space:]]*(#.*)?$' packages/server/.env.prod; then
             echo "::error::AUTH_DISABLED=true —— 生产严禁,会让站点完全不设防"
             exit 1
           fi
