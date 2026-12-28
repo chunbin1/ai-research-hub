@@ -258,3 +258,41 @@ test('搜索 429 退避后仍失败抛 rate_limited', async () => {
   assert.equal(calls, 3)
   assert.deepEqual(slept, [1000, 2000])
 })
+
+test('close/adj/high/low 含 0、负数或 NaN 的脏 bar 整根跳过', async () => {
+  const payload = fakePayload({ closes: [100, 0, 102, 103, 104], session: sessionOn(4) }) as any
+  payload.chart.result[0].indicators.adjclose[0].adjclose[2] = -1
+  payload.chart.result[0].indicators.quote[0].high[3] = Number.NaN
+  payload.chart.result[0].indicators.quote[0].low[4] = 0
+  const s = await fetchDailyQuotes('ALB', {
+    fetchImpl: okFetch(payload) as unknown as typeof fetch,
+    nowMs: () => (sessionOn(4).end + 3600) * 1000,
+  })
+  assert.deepEqual(s.bars.map(b => b.date), ['2026-08-18'])
+})
+
+test('fetchDailyQuotes 超时转为中文 YahooError(bad_response)', async () => {
+  const slowFetch = (_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+  })
+  await assert.rejects(
+    () => fetchDailyQuotes('ALB', {
+      fetchImpl: slowFetch as unknown as typeof fetch,
+      timeoutMs: 25,
+    }),
+    (err: unknown) => err instanceof YahooError && err.kind === 'bad_response' && err.message.includes('超时'),
+  )
+})
+
+test('searchYahooSymbols 超时转为中文 YahooError(bad_response)', async () => {
+  const slowFetch = (_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+  })
+  await assert.rejects(
+    () => searchYahooSymbols('alb', {
+      fetchImpl: slowFetch as unknown as typeof fetch,
+      timeoutMs: 25,
+    }),
+    (err: unknown) => err instanceof YahooError && err.kind === 'bad_response' && err.message.includes('超时'),
+  )
+})

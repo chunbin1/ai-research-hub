@@ -31,6 +31,7 @@ import { startWhaleSync } from './jobs/whaleSync.js'
 import { registerHttpRoutes } from './http.js'
 
 const app = Fastify({
+  trustProxy: true,
   logger: { transport: { target: 'pino-pretty', options: { colorize: true } } },
 })
 

@@ -145,10 +145,42 @@ function isOnlyHeadings(text: string): boolean {
  * 表)反倒失去了标题。腾讯篇的「3.2 游戏开发/发行」、煤炭篇的「3.1 上游 · 动力
  * 煤开采」都是这么被切坏的。
  */
+/**
+ * 对单个仍超过 maxChars 的片段退化为按单换行 \n 二次切分；
+ * 若单行本身仍超过 maxChars * 2，则按 maxChars 字符硬切，防止超大无空行段落（如大表格）撑爆 Embedding 上限。
+ */
+function splitOversizedPiece(md: string, start: number, end: number, maxChars: number): Array<{ start: number; end: number }> {
+  if (md.slice(start, end).trim().length <= maxChars) return [{ start, end }]
+  const pieces: Array<{ start: number; end: number }> = []
+  let cur = start
+  let pos = start
+  while (pos < end) {
+    const nl = md.indexOf('\n', pos)
+    const lineEnd = nl === -1 || nl >= end ? end : nl + 1
+    if (lineEnd - cur > maxChars && cur < pos && !isOnlyHeadings(md.slice(cur, pos))) {
+      pieces.push({ start: cur, end: pos })
+      cur = pos
+    }
+    if (lineEnd - cur > maxChars * 2) {
+      if (cur < pos && !isOnlyHeadings(md.slice(cur, pos))) {
+        pieces.push({ start: cur, end: pos })
+        cur = pos
+      }
+      while (lineEnd - cur > maxChars) {
+        pieces.push({ start: cur, end: cur + maxChars })
+        cur += maxChars
+      }
+    }
+    pos = lineEnd
+  }
+  if (cur < end) pieces.push({ start: cur, end })
+  return pieces
+}
+
 function splitByParagraph(md: string, start: number, end: number, maxChars: number) {
   const text = md.slice(start, end)
   if (text.trim().length <= maxChars) return [{ start, end }]
-  const pieces: Array<{ start: number; end: number }> = []
+  const rawPieces: Array<{ start: number; end: number }> = []
   let cur = start
   const paras = text.split(/\n\n+/)
   let cursor = start
@@ -157,12 +189,12 @@ function splitByParagraph(md: string, start: number, end: number, maxChars: numb
     const pEnd = pStart + p.length
     cursor = pEnd
     if (pEnd - cur > maxChars && cur < pStart && !isOnlyHeadings(md.slice(cur, pStart))) {
-      pieces.push({ start: cur, end: pStart })
+      rawPieces.push({ start: cur, end: pStart })
       cur = pStart
     }
   }
-  pieces.push({ start: cur, end })
-  return pieces
+  rawPieces.push({ start: cur, end })
+  return rawPieces.flatMap(piece => splitOversizedPiece(md, piece.start, piece.end, maxChars))
 }
 
 /**

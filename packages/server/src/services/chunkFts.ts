@@ -127,11 +127,16 @@ export function countChunkFts(db: DB): number {
  *
  * 返回 null 表示查询不足 3 字、构造不出 trigram,调用方应退化为纯向量。
  */
+const MAX_QUERY_CHARS = 300
+const MAX_TRIGRAMS = 180
+
 export function toMatchExpr(query: string): string | null {
-  const s = query.replace(/\s+/g, '')
+  const s = query.replace(/\s+/g, '').slice(0, MAX_QUERY_CHARS)
   if (s.length < 3) return null
   const grams = new Set<string>()
-  for (let i = 0; i + 3 <= s.length; i++) grams.add(s.slice(i, i + 3))
+  for (let i = 0; i + 3 <= s.length && grams.size < MAX_TRIGRAMS; i++) {
+    grams.add(s.slice(i, i + 3))
+  }
   return [...grams].map(g => `"${g.replace(/"/g, '""')}"`).join(' OR ')
 }
 

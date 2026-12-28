@@ -7,9 +7,10 @@ import cookie from '@fastify/cookie'
 
 delete process.env.AUTH_DISABLED
 
-const { initUserTables } = await import('../services/userStore.ts')
+const { initUserTables, upsertGithubUser } = await import('../services/userStore.ts')
 const { clearOAuthCache } = await import('../services/oauthFlow.ts')
 const { authRoutes } = await import('./auth.ts')
+const { registerHttpRoutes } = await import('../http.ts')
 
 async function freshApp() {
   initUserTables(new Database(':memory:'))
@@ -327,5 +328,193 @@ test('providers 只列出配了凭证的登录方式', async () => {
   const res = await app.inject({ method: 'GET', url: '/api/auth/providers' })
   assert.equal(res.statusCode, 200)
   assert.deepEqual(res.json(), { github: true, google: false })
+})
+
+test('登出后旧 Cookie 在服务端立即失效(重放返回 401),重新登录签发新版本可用', async () => {
+  process.env.GITHUB_CLIENT_ID = 'gh-id'
+  process.env.GITHUB_CLIENT_SECRET = 'gh-secret'
+  process.env.APP_URL = 'http://localhost:5173'
+  const original = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === 'https://github.com/login/oauth/access_token') {
+      return Response.json({ access_token: 'ghtok', token_type: 'bearer' })
+    }
+    if (url === 'https://api.github.com/user') {
+      return Response.json({ id: 777, login: 'revoked-user', avatar_url: null })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }) as typeof fetch
+
+  try {
+    const app = await freshApp()
+    async function loginOnce() {
+      const start = await app.inject({ method: 'GET', url: '/api/auth/github' })
+      const jar = cookieJar(start.headers['set-cookie'])
+      const done = await app.inject({
+        method: 'GET',
+        url: `/api/auth/github/callback?code=abc&state=${encodeURIComponent(jar.oauth_state_github)}&iss=${encodeURIComponent('https://github.com/login/oauth')}`,
+        cookies: {
+          oauth_state_github: jar.oauth_state_github,
+          oauth_verifier_github: jar.oauth_verifier_github,
+        },
+      })
+      return cookieJar(done.headers['set-cookie']).uid
+    }
+
+    const oldUidCookie = await loginOnce()
+    const me1 = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
+    assert.equal(me1.statusCode, 200)
+    assert.equal(me1.json()?.username, 'revoked-user')
+
+    const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', cookies: { uid: oldUidCookie } })
+    assert.equal(logout.statusCode, 200)
+
+    // 重放登出前的旧 Cookie -> 未登录态(200 + null)
+    const replay = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
+    assert.equal(replay.statusCode, 200)
+    assert.equal(replay.json(), null)
+
+    // 重新登录签发新 session_version 的 Cookie -> 可读用户,但旧 Cookie 依然视为未登录
+    const newUidCookie = await loginOnce()
+    const me2 = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: newUidCookie } })
+    assert.equal(me2.statusCode, 200)
+    assert.equal(me2.json()?.username, 'revoked-user')
+    const replayAgain = await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: oldUidCookie } })
+    assert.equal(replayAgain.statusCode, 200)
+    assert.equal(replayAgain.json(), null)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('过期 Cookie 与无时间戳旧格式 Cookie 一律视为未登录(返回 null)', async () => {
+  const app = await freshApp()
+  const user = upsertGithubUser({ githubId: 888, username: 'expiry-user', avatarUrl: null })
+
+  const expiredCookie = app.signCookie(`${user.id}.${Date.now() - 1000}.0`)
+  const legacyCookie = app.signCookie(user.id)
+  const wrongVerCookie = app.signCookie(`${user.id}.${Date.now() + 60_000}.99`)
+  const validCookie = app.signCookie(`${user.id}.${Date.now() + 60_000}.0`)
+
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: expiredCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: legacyCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: wrongVerCookie } })).json(), null)
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).json()?.username, 'expiry-user')
+})
+
+test('CSRF 防护:跨站/同站子域/Origin:null/错误 Referer 写请求返回 403,同源与豁免路由放行', async () => {
+  const prevAppUrl = process.env.APP_URL
+  process.env.APP_URL = 'https://report.example.com'
+  try {
+    initUserTables(new Database(':memory:'))
+    const app = fastify({ logger: false })
+    await app.register(cookie, { secret: 'test-cookie-secret' })
+    await registerHttpRoutes(app)
+    await app.ready()
+
+    const user = upsertGithubUser({ githubId: 999, username: 'csrf-user', avatarUrl: null })
+    const validCookie = app.signCookie(`${user.id}.${Date.now() + 60_000}.0`)
+
+    // 1) 跨站 Origin -> 403 csrf_rejected,且不会把会话登出
+    const crossOrigin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      cookies: { uid: validCookie },
+      headers: { origin: 'https://evil.example.com' },
+    })
+    assert.equal(crossOrigin.statusCode, 403)
+    assert.deepEqual(crossOrigin.json(), { error: 'csrf_rejected' })
+    assert.equal((await app.inject({ method: 'GET', url: '/api/auth/me', cookies: { uid: validCookie } })).json()?.username, 'csrf-user')
+
+    // 2) Origin: null -> 403
+    const nullOrigin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { origin: 'null' },
+    })
+    assert.equal(nullOrigin.statusCode, 403)
+    assert.deepEqual(nullOrigin.json(), { error: 'csrf_rejected' })
+
+    // 3) 同主域兄弟子站 Sec-Fetch-Site: same-site -> 403
+    const sameSite = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { 'sec-fetch-site': 'same-site' },
+    })
+    assert.equal(sameSite.statusCode, 403)
+    assert.deepEqual(sameSite.json(), { error: 'csrf_rejected' })
+
+    // 4) 跨站 Sec-Fetch-Site: cross-site -> 403
+    const crossSite = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(crossSite.statusCode, 403)
+    assert.deepEqual(crossSite.json(), { error: 'csrf_rejected' })
+
+    // 5) 生产 APP_URL 下拒绝 localhost Origin -> 403
+    const prodLocalhost = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { origin: 'http://localhost:5173' },
+    })
+    assert.equal(prodLocalhost.statusCode, 403)
+
+    // 6) 无 Origin 但 Referer 跨站 -> 403
+    const badReferer = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { referer: 'https://evil.example.com/page' },
+    })
+    assert.equal(badReferer.statusCode, 403)
+
+    // 7) 豁免接口 /api/holdings 与 /api/mcp 不受 CSRF 403 拦截
+    const holdingsRes = await app.inject({
+      method: 'PUT',
+      url: '/api/holdings',
+      headers: { origin: 'https://evil.example.com', 'sec-fetch-site': 'cross-site' },
+      payload: { holdings: [] },
+    })
+    assert.notEqual(holdingsRes.statusCode, 403)
+
+    const mcpRes = await app.inject({
+      method: 'POST',
+      url: '/api/mcp',
+      headers: { origin: 'https://evil.example.com', 'sec-fetch-site': 'cross-site' },
+      payload: {},
+    })
+    assert.notEqual(mcpRes.statusCode, 403)
+
+    // 8) 同源 Origin + Sec-Fetch-Site: same-origin -> 200 放行
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      cookies: { uid: validCookie },
+      headers: { origin: 'https://report.example.com', 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(okRes.statusCode, 200)
+
+    // 9) APP_URL 为 localhost 时允许 localhost:5173 与 localhost:4173
+    process.env.APP_URL = 'http://localhost:3001'
+    const dev5173 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { origin: 'http://localhost:5173', 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(dev5173.statusCode, 200)
+    const dev4173 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { origin: 'http://localhost:4173', 'sec-fetch-site': 'same-origin' },
+    })
+    assert.equal(dev4173.statusCode, 200)
+
+    await app.close()
+  } finally {
+    if (prevAppUrl === undefined) delete process.env.APP_URL
+    else process.env.APP_URL = prevAppUrl
+  }
 })
 })

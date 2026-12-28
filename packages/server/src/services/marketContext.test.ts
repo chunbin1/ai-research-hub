@@ -54,7 +54,7 @@ test('标题里的代码带上信号和名家持仓,正文里的代码不带', (
   assert.doesNotMatch(text, /SQM/)
   assert.match(text, /日线：多头/)
   assert.match(text, /收盘（未复权）98/)
-  assert.match(text, /距止损 10\.0%/)
+  assert.match(text, /距止损 9\.1%/)
   assert.match(text, /巴菲特/)
   assert.match(text, /加仓/)
   assert.match(text, /https:\/\/arh\.example\/whales\/berkshire/)

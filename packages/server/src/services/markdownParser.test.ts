@@ -108,12 +108,34 @@ test('不变式:原文每个非空白字符都落在某个块的 [char_start,cha
   }
 })
 
-test('超长小节不会把标题切成孤立的空壳块', () => {
+test('超长小节不会把标题切成孤立的空壳块，且超长表格按行二次切分', () => {
   const table = Array.from({ length: 40 }, (_, i) => `| 公司${i} | 代码${i} | 市值${i} |`).join('\n')
-  const { chunks } = parseMarkdown(`### 3.2 游戏开发/发行\n\n${table}\n`, { maxChars: 300 })
+  const md = `### 3.2 游戏开发/发行\n\n${table}\n`
+  const { chunks } = parseMarkdown(md, { maxChars: 300 })
+  assert.ok(chunks.length > 1, '超长表格应按单换行二次切分为多块')
   assert.ok(chunks[0].content.length > 60, `第一块不该只剩标题: ${JSON.stringify(chunks[0].content)}`)
   assert.ok(chunks[0].content.includes('游戏开发/发行') && chunks[0].content.includes('公司0'),
     '标题必须和它后面的内容待在同一块里')
+  assert.ok(chunks.every(c => c.content.length <= 300), '每块长度应不超过 maxChars')
+  // 验证无字符遗漏
+  const covered = new Uint8Array(md.length)
+  for (const c of chunks) covered.fill(1, c.char_start, c.char_end)
+  for (let i = 0; i < md.length; i++) {
+    if (md[i].trim()) assert.equal(covered[i], 1, `offset ${i} 遗漏`)
+  }
+})
+
+test('超长无换行单行超过 maxChars * 2 时按字符硬切', () => {
+  const longLine = '字'.repeat(2500)
+  const md = `## 超长行\n\n${longLine}\n`
+  const { chunks } = parseMarkdown(md, { maxChars: 300 })
+  assert.ok(chunks.length >= 8)
+  assert.ok(chunks.every(c => c.content.length <= 300))
+  const covered = new Uint8Array(md.length)
+  for (const c of chunks) covered.fill(1, c.char_start, c.char_end)
+  for (let i = 0; i < md.length; i++) {
+    if (md[i].trim()) assert.equal(covered[i], 1, `offset ${i} 遗漏`)
+  }
 })
 
 test('纯导航标题后面跟一条分隔线,仍算没有正文', () => {

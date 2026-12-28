@@ -51,7 +51,7 @@ test('登录但不是管理员时增删 403，名单不变', async () => {
     syncOne: async () => 'empty',
   })
   await app.ready()
-  const headers = { cookie: `uid=${app.signCookie('usr_member')}` }
+  const headers = { cookie: `uid=${app.signCookie(`usr_member.${Date.now() + 60_000}.0`)}` }
 
   const created = await app.inject({
     method: 'POST',

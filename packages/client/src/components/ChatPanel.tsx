@@ -4,10 +4,15 @@ import { ArrowUpOutlined, CloseOutlined, GithubOutlined, GoogleOutlined, RightOu
 import { useDocChat } from '../hooks/useDocChat'
 import { useAuth } from '../hooks/useAuth'
 import { useLLMConfig } from '../hooks/useLLMConfig'
-import Markdown from 'react-markdown'
+import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkCjkFriendly from 'remark-cjk-friendly'
 import { AskElsewhereDialog } from './AskElsewhereDialog'
+
+const CHAT_MD_COMPONENTS: Components = {
+  // 禁止 AI 聊天回答自动渲染 <img>,防止间接提示词注入诱导模型拼出外链图片 URL 外带对话上下文
+  img: ({ alt }) => <span className="text-ink-faint">[图片{alt ? `: ${alt}` : ''}]</span>,
+}
 
 interface Props {
   docId: string
@@ -168,7 +173,7 @@ export default function ChatPanel({
             }
           >
             {m.role === 'assistant'
-              ? <Markdown remarkPlugins={[remarkGfm, remarkCjkFriendly]}>{m.content || '…'}</Markdown>
+              ? <Markdown remarkPlugins={[remarkGfm, remarkCjkFriendly]} components={CHAT_MD_COMPONENTS}>{m.content || '…'}</Markdown>
               : m.content}
             {/* 回答基于的版本和正在看的不同时才标 —— 同一版本的标注只是噪音 */}
             {m.role === 'assistant' && m.version !== undefined && version !== undefined && m.version !== version && (

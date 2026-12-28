@@ -1,23 +1,55 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { Card, Empty } from 'antd'
+import { Alert, Card, Empty } from 'antd'
 import { useEval } from '../hooks/useEval'
+import { useAuth } from '../hooks/useAuth'
 import { BackLink } from '../components/BackLink'
 import type { EvalResultRow } from '../types'
 
-const pct = (v: number) => `${Math.round(v * 100)}%`
+const pct = (v: number | null | undefined) => (v == null ? '—' : `${Math.round(v * 100)}%`)
 
 export default function EvalDetailPage() {
   const { docId = '' } = useParams()
-  const { fetchDetail } = useEval()
+  const { user, loading: authLoading } = useAuth()
+  const { fetchDetail } = useEval(false)
   const [results, setResults] = useState<EvalResultRow[]>([])
   const [title, setTitle] = useState('')
+  const [detailLoading, setDetailLoading] = useState(true)
 
   useEffect(() => {
-    void fetchDetail(docId).then(d => {
-      if (d) { setResults(d.results); setTitle(`召回${pct(d.run.avg_recall)} · 精确${pct(d.run.avg_precision)} · 忠实${pct(d.run.avg_faithfulness)} · 相关${pct(d.run.avg_relevancy)}`) }
-    })
-  }, [docId, fetchDetail])
+    if (authLoading) return
+    if (!user?.isAdmin) {
+      setDetailLoading(false)
+      return
+    }
+    let alive = true
+    setDetailLoading(true)
+    void fetchDetail(docId)
+      .then(d => {
+        if (!alive) return
+        if (d) {
+          setResults(d.results)
+          setTitle(`召回${pct(d.run.avg_recall)} · 精确${pct(d.run.avg_precision)} · 忠实${pct(d.run.avg_faithfulness)} · 相关${pct(d.run.avg_relevancy)}`)
+        } else {
+          setResults([])
+          setTitle('')
+        }
+      })
+      .finally(() => { if (alive) setDetailLoading(false) })
+    return () => { alive = false }
+  }, [docId, fetchDetail, authLoading, user?.isAdmin])
+
+  if (authLoading || detailLoading) {
+    return <div className="mx-auto max-w-[860px] px-4 py-8 text-[#999]">加载中…</div>
+  }
+
+  if (!user?.isAdmin) {
+    return (
+      <div className="mx-auto max-w-[860px] px-4 py-8">
+        <Alert type="warning" showIcon title="需要管理员权限" />
+      </div>
+    )
+  }
 
   return (
     <div className="mx-auto max-w-[860px] px-4 py-5 md:px-6 md:py-7">

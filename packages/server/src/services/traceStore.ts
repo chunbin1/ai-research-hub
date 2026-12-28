@@ -52,12 +52,26 @@ const insertSpanSql = `INSERT INTO trace_spans
   (id, trace_id, parent_span_id, name, status, start_offset_ms, duration_ms, degraded_reason, input, output, metadata, error_message)
   VALUES (@id, @trace_id, @parent_span_id, @name, @status, @start_offset_ms, @duration_ms, @degraded_reason, @input, @output, @metadata, @error_message)`
 
-export function saveTrace(trace: TraceRecord, spans: SpanRecord[]): void {
+export const MAX_TRACES = 2000
+
+export function saveTrace(trace: TraceRecord, spans: SpanRecord[], maxTraces = MAX_TRACES): void {
   const insTrace = db().prepare(insertTraceSql)
   const insSpan = db().prepare(insertSpanSql)
   db().transaction(() => {
     insTrace.run(trace)
     for (const s of spans) insSpan.run(s)
+    const { c } = db().prepare('SELECT COUNT(*) AS c FROM traces').get() as { c: number }
+    if (c > maxTraces) {
+      const oldIds = (db()
+        .prepare('SELECT id FROM traces ORDER BY started_at ASC, rowid ASC LIMIT ?')
+        .all(c - maxTraces) as Array<{ id: string }>)
+        .map(r => r.id)
+      if (oldIds.length > 0) {
+        const ph = oldIds.map(() => '?').join(',')
+        db().prepare(`DELETE FROM trace_spans WHERE trace_id IN (${ph})`).run(...oldIds)
+        db().prepare(`DELETE FROM traces WHERE id IN (${ph})`).run(...oldIds)
+      }
+    }
   })()
 }
 

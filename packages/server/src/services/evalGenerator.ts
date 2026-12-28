@@ -3,12 +3,26 @@ import OpenAI from 'openai'
 import { readRawMarkdown } from './documentStore.js'
 import { parseMarkdown } from './markdownParser.js'
 import { throttledCompletion } from './llmThrottle.js'
+import { serverLLMConfig } from '../llm.js'
 import { logLlmRequest } from '../llmLog.js'
 
-const MODEL = (process.env.ZHIPU_MODEL ?? 'glm-4.7-flash').split(',')[0].trim()
-
-function getClient(): OpenAI {
-  return new OpenAI({ apiKey: process.env.ZHIPU_API_KEY, baseURL: 'https://open.bigmodel.cn/api/paas/v4/' })
+function resolveEvalLLM(): { client: OpenAI; model: string } {
+  try {
+    const cfg = serverLLMConfig()
+    if (cfg.kind === 'openai' && cfg.apiKey) {
+      return {
+        client: new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL }),
+        model: cfg.models[0],
+      }
+    }
+  } catch {
+    // 站点配置不可用时回落到 ZHIPU 环境变量
+  }
+  const model = (process.env.ZHIPU_MODEL ?? 'glm-4.7-flash').split(',')[0].trim() || 'glm-4.7-flash'
+  return {
+    client: new OpenAI({ apiKey: process.env.ZHIPU_API_KEY, baseURL: 'https://open.bigmodel.cn/api/paas/v4/' }),
+    model,
+  }
 }
 
 export interface GeneratedCase {
@@ -58,15 +72,19 @@ export async function generateSampledCases(docId: string, sampleSize: number): P
 
   const out: GeneratedCase[] = []
   for (const c of picked) {
+    const { client, model } = resolveEvalLLM()
     const prompt = buildPrompt(c.content)
-    logLlmRequest('eval/generate', { model: MODEL, messages: [{ role: 'user', content: prompt }] })
+    logLlmRequest('eval/generate', { model, messages: [{ role: 'user', content: prompt }] })
     try {
-      const completion = await throttledCompletion(() =>
-        getClient().chat.completions.create({
-          model: MODEL,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.3,
-        }),
+      const completion = await throttledCompletion((signal) =>
+        client.chat.completions.create(
+          {
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature: 0.3,
+          },
+          { signal },
+        ),
       )
       const raw = completion.choices[0]?.message?.content ?? ''
       const parsed = JSON.parse(stripFences(raw)) as { question?: unknown; expected_answer?: unknown }

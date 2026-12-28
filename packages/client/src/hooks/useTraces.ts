@@ -59,7 +59,7 @@ export function useTraces(): UseTracesReturn {
   }, [])
 
   const fetchDetail = useCallback(async (id: string): Promise<TraceDetail | null> => {
-    const res = await fetch(`${API}/traces/${id}`)
+    const res = await fetch(`${API}/traces/${encodeURIComponent(id)}`)
     if (!res.ok) return null
     return res.json() as Promise<TraceDetail>
   }, [])

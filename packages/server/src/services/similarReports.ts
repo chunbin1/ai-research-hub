@@ -128,6 +128,30 @@ function shingles(md: string): Set<number> {
   return out
 }
 
+const MAX_SHINGLE_CACHE = 200
+const bodyShingleCache = new Map<string, Set<number>>()
+
+function shingleKey(md: string): string {
+  return `${md.length}:${hash(md)}:${md.slice(0, 64)}:${md.slice(-64)}`
+}
+
+function cachedShingles(md: string): Set<number> {
+  const key = shingleKey(md)
+  let set = bodyShingleCache.get(key)
+  if (set) {
+    bodyShingleCache.delete(key)
+    bodyShingleCache.set(key, set)
+    return set
+  }
+  set = shingles(md)
+  bodyShingleCache.set(key, set)
+  while (bodyShingleCache.size > MAX_SHINGLE_CACHE) {
+    const oldest = bodyShingleCache.keys().next().value
+    if (oldest !== undefined) bodyShingleCache.delete(oldest)
+  }
+  return set
+}
+
 function jaccard<T>(a: Set<T>, b: Set<T>): number {
   const [small, big] = a.size <= b.size ? [a, b] : [b, a]
   let inter = 0
@@ -224,12 +248,12 @@ export function findSimilarReports(
 ): SimilarReport[] {
   const round = (n: number) => Math.round(n * 100) / 100
   const body = shingles(upload.markdown)
-  // 每篇的正文指纹只算一次:过滤和打分都要用
-  const shingleCache = new Map<number, Set<number>>()
-  const shinglesOf = (i: number) => {
-    let sh = shingleCache.get(i)
-    if (!sh) shingleCache.set(i, sh = shingles(all[i].markdown!))
-    return sh
+  // 跨请求复用未变研报的 5-gram shingle 集合,同时本轮内按需读取
+  const shinglesOf = (i: number) => cachedShingles(all[i].markdown!)
+  const pruneCache = () => {
+    const live = new Set<string>()
+    for (const r of all) if (r.markdown !== null) live.add(shingleKey(r.markdown))
+    for (const k of bodyShingleCache.keys()) if (!live.has(k)) bodyShingleCache.delete(k)
   }
   // 类型不同的候选只在正文重合过线时保留(见上面的说明)。
   // topic 与 all 按下标对齐,过滤时两边同取子集
@@ -238,7 +262,10 @@ export function findSimilarReports(
     || (all[i].markdown !== null && jaccard(body, shinglesOf(i)) >= CONTENT_MIN))
   const existing = keep.map(i => all[i])
   const topic = allTopic && keep.map(i => allTopic[i])
-  if (existing.length === 0) return []
+  if (existing.length === 0) {
+    pruneCache()
+    return []
+  }
   // 标题分在整库上算,再取保留下来的子集。「太常见的 bigram 不计分」靠的是整库的文档频率:
   // 同类子集很小时(早期公司研报只有一两篇),「投资」「研究」「报告」这类模板字会被当成稀有字,
   // 任何新的公司研报都会和库里唯一那篇公司研报「标题相近」。
@@ -259,9 +286,11 @@ export function findSimilarReports(
     const topicLeads = topic !== undefined && topic[i] >= topicBar
     return { candidate: { id: r.id, titleScore, contentScore, topicScore, titleMatch, contentMatch, likely }, rank, keep: likely || topicLeads }
   })
-  return scored
+  const result = scored
     .filter(s => s.keep)
     .sort((a, b) => b.rank - a.rank)
     .slice(0, MAX_CANDIDATES)
     .map(s => s.candidate)
+  pruneCache()
+  return result
 }

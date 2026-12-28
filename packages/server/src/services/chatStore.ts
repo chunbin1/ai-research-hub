@@ -69,3 +69,8 @@ export function getMessages(userId: string, docId: string): ChatMessageRow[] {
     .prepare('SELECT * FROM chat_messages WHERE user_id = ? AND doc_id = ? ORDER BY seq ASC')
     .all(userId, docId) as ChatMessageRow[]
 }
+
+export function deleteMessagesByDoc(docId: string): void {
+  if (!_db) return
+  _db.prepare('DELETE FROM chat_messages WHERE doc_id = ?').run(docId)
+}

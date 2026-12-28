@@ -8,6 +8,8 @@ import {
   MESSAGE_LIMIT,
   upsertGithubUser,
   upsertGoogleUser,
+  getUserById,
+  bumpSessionVersion,
 } from './userStore.ts'
 
 function seedUser(db: Database.Database, p: { id: string; messageCount: number; unlimited?: number; isAdmin?: number }) {
@@ -142,4 +144,54 @@ test('unlimited 用户 tryReserveMessage 始终返回 true(且仍计数,无害)'
   assert.equal(tryReserveMessage('u3'), true)
   const row = db.prepare('SELECT message_count FROM users WHERE id = ?').get('u3') as { message_count: number }
   assert.equal(row.message_count, MESSAGE_LIMIT + 2)
+})
+
+test('genId 使用安全 UUID 格式,且新用户 session_version 默认为 0、bumpSessionVersion 自增', () => {
+  const db = new Database(':memory:')
+  initUserTables(db)
+  const gh = upsertGithubUser({ githubId: 101, username: 'alice', avatarUrl: null })
+  const gg = upsertGoogleUser({ googleSub: 'sub-uuid', email: 'bob@example.com', avatarUrl: null })
+
+  const uuidRe = /^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  assert.match(gh.id, uuidRe)
+  assert.match(gg.id, uuidRe)
+  assert.equal(gh.session_version, 0)
+  assert.equal(gg.session_version, 0)
+
+  bumpSessionVersion(gh.id)
+  assert.equal(getUserById(gh.id)?.session_version, 1)
+  bumpSessionVersion(gh.id)
+  assert.equal(getUserById(gh.id)?.session_version, 2)
+  // 再次登录返回现有 session_version 不重置
+  const ghAgain = upsertGithubUser({ githubId: 101, username: 'alice2', avatarUrl: null })
+  assert.equal(ghAgain.session_version, 2)
+})
+
+test('存量表缺少 session_version 列时 ALTER TABLE 迁移补齐并默认为 0', () => {
+  const db = new Database(':memory:')
+  db.exec(`
+    CREATE TABLE users (
+      id            TEXT PRIMARY KEY,
+      github_id     INTEGER UNIQUE,
+      google_sub    TEXT UNIQUE,
+      username      TEXT NOT NULL,
+      avatar_url    TEXT,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      unlimited     INTEGER NOT NULL DEFAULT 0,
+      is_admin      INTEGER NOT NULL DEFAULT 0,
+      created_at    TEXT NOT NULL
+    );
+  `)
+  db.prepare(
+    `INSERT INTO users (id, github_id, google_sub, username, avatar_url, message_count, unlimited, is_admin, created_at)
+     VALUES ('usr_legacy', 99, NULL, 'legacy', NULL, 2, 0, 0, '2026-01-01')`,
+  ).run()
+
+  initUserTables(db)
+
+  const user = getUserById('usr_legacy')
+  assert.ok(user)
+  assert.equal(user.session_version, 0)
+  bumpSessionVersion('usr_legacy')
+  assert.equal(getUserById('usr_legacy')?.session_version, 1)
 })
