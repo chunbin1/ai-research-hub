@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+dist
+**/dist
+data
+packages/server/data
+.git
+.github
+.claude
+.superpowers
+docs
+*.log
+.env
+packages/*/.env*
