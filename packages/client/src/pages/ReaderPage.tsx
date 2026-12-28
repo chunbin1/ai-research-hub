@@ -28,6 +28,22 @@ import type { DocumentVersion } from '../types'
 
 const CHAT_OPEN_KEY = 'reader.chatOpen'
 
+function readChatOpen(): boolean {
+  try {
+    return localStorage.getItem(CHAT_OPEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeChatOpen(open: boolean): void {
+  try {
+    localStorage.setItem(CHAT_OPEN_KEY, open ? '1' : '0')
+  } catch {
+    /* 无痕模式或 localStorage 不可用(如 Node 26 + happy-dom)时静默忽略 */
+  }
+}
+
 /** 版本日期:YYYY-MM-DD(设计稿版本下拉里的格式) */
 function formatDate(iso: string): string {
   const d = new Date(iso)
@@ -53,7 +69,7 @@ export default function ReaderPage() {
   // 手机:恒为收起且不写 localStorage——否则一进阅读页就被问答弹层盖掉大半正文。
   // 跨断点缩放窗口时不重置该值:它在两侧语义一致(问答是否可见),重置会让面板莫名开合。
   const [chatOpen, setChatOpen] = useState(() =>
-    isMobile ? false : localStorage.getItem(CHAT_OPEN_KEY) === '1',
+    isMobile ? false : readChatOpen(),
   )
   const toolbarRef = useRef<HTMLDivElement>(null)
 
@@ -173,7 +189,7 @@ export default function ReaderPage() {
 
   function setChat(open: boolean) {
     setChatOpen(open)
-    if (!isMobile) localStorage.setItem(CHAT_OPEN_KEY, open ? '1' : '0')
+    if (!isMobile) writeChatOpen(open)
     // 移动端问答弹层和其他弹层互斥
     if (isMobile && open) setSheet(null)
   }
@@ -358,7 +374,7 @@ export default function ReaderPage() {
             chatOpen ? 'md:flex' : ''
           }`}
         >
-          {!isMobile && <ChatPanel {...chatProps} open={chatOpen} onClose={() => setChat(false)} />}
+          {!isMobile && <ChatPanel key={id} {...chatProps} open={chatOpen} onClose={() => setChat(false)} />}
         </aside>
       </div>
 
@@ -447,7 +463,7 @@ export default function ReaderPage() {
             rootClassName="reader-chat-drawer"
             styles={{ body: { padding: 0, overflow: 'hidden' }, section: { borderRadius: '14px 14px 0 0' } }}
           >
-            <ChatPanel {...chatProps} variant="sheet" open={chatOpen} onClose={() => setChatOpen(false)} />
+            <ChatPanel key={id} {...chatProps} variant="sheet" open={chatOpen} onClose={() => setChatOpen(false)} />
           </Drawer>
         </>
       )}

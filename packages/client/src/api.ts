@@ -11,7 +11,7 @@ export const api = {
     document: Document; markdown: string; version: number; versions: DocumentVersion[]
   }> {
     const q = version === undefined ? '' : `?version=${version}`
-    const r = await fetch(`/api/documents/${id}${q}`)
+    const r = await fetch(`/api/documents/${encodeURIComponent(id)}${q}`)
     if (r.status === 404 && version !== undefined) throw new Error(`没有 v${version} 这个版本`)
     if (!r.ok) throw new Error('报告加载失败')
     return r.json()
@@ -21,7 +21,7 @@ export const api = {
     // note 必须在 file 前面:服务端流式解析,只读得到文件之前的字段
     if (note.trim()) fd.append('note', note.trim())
     fd.append('file', file)
-    const r = await fetch(`/api/documents/${id}/versions`, { method: 'POST', body: fd })
+    const r = await fetch(`/api/documents/${encodeURIComponent(id)}/versions`, { method: 'POST', body: fd })
     if (!r.ok) {
       const body = await r.json().catch(() => ({})) as { error?: string; message?: string }
       throw new Error(body.message ?? body.error ?? '上传失败')
@@ -52,7 +52,7 @@ export const api = {
     return r.json()
   },
   async setDocumentKind(id: string, kind: ReportKind): Promise<void> {
-    const r = await fetch(`/api/documents/${id}`, {
+    const r = await fetch(`/api/documents/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ kind }),
@@ -60,7 +60,7 @@ export const api = {
     if (!r.ok) throw new Error('修改类型失败')
   },
   async deleteDocument(id: string): Promise<void> {
-    const r = await fetch(`/api/documents/${id}`, { method: 'DELETE' })
+    const r = await fetch(`/api/documents/${encodeURIComponent(id)}`, { method: 'DELETE' })
     if (!r.ok) throw new Error('删除失败')
   },
   async getMessages(docId: string): Promise<import('./types').ChatMessage[]> {

@@ -1,11 +1,12 @@
 import { useNavigate } from 'react-router-dom'
 import { BarChartOutlined } from '@ant-design/icons'
-import { Card, Statistic, Table, Tag, Button } from 'antd'
+import { Alert, Card, Statistic, Table, Tag, Button } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useEval } from '../hooks/useEval'
+import { useAuth } from '../hooks/useAuth'
 import type { EvalReportRow, EvalStatus } from '../types'
 
-const pct = (v: number | null) => (v === null ? '—' : `${Math.round(v * 100)}%`)
+const pct = (v: number | null | undefined) => (v == null ? '—' : `${Math.round(v * 100)}%`)
 
 const statusTag: Record<EvalStatus, { color: string; label: string }> = {
   none:    { color: 'default',    label: '未评估' },
@@ -15,8 +16,21 @@ const statusTag: Record<EvalStatus, { color: string; label: string }> = {
 }
 
 export default function EvalDashboard() {
-  const { stats, reports, runEval } = useEval()
+  const { user, loading: authLoading } = useAuth()
+  const { stats, reports, loading, runEval } = useEval(!authLoading && Boolean(user?.isAdmin))
   const navigate = useNavigate()
+
+  if (authLoading || loading) {
+    return <div className="mx-auto max-w-[1100px] px-4 py-8 text-[#999]">加载中…</div>
+  }
+
+  if (!user?.isAdmin) {
+    return (
+      <div className="mx-auto max-w-[1100px] px-4 py-8">
+        <Alert type="warning" showIcon title="需要管理员权限" />
+      </div>
+    )
+  }
 
   const metrics = [
     { title: '已评估篇数', value: stats?.docsEvaluated ?? 0 },
@@ -33,7 +47,7 @@ export default function EvalDashboard() {
       render: (v: string, r) => (
         <span
           className={r.status === 'done' ? 'cursor-pointer hover:text-gold' : ''}
-          onClick={() => r.status === 'done' && navigate(`/eval/${r.doc_id}`)}
+          onClick={() => r.status === 'done' && navigate(`/eval/${encodeURIComponent(r.doc_id)}`)}
         >{v}</span>
       ),
     },

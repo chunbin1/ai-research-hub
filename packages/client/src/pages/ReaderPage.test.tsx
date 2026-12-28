@@ -1,19 +1,24 @@
+import { useState } from 'react'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import { Link, MemoryRouter, Routes, Route } from 'react-router-dom'
 import { stubMatchMedia } from '../test/matchMedia'
 import ReaderPage from './ReaderPage'
 import { api } from '../api'
 
-// ChatPanel 真身依赖 SSE / fetch,这里换成只暴露一个「来源」按钮的替身,
-// 测的是 ReaderPage 自己的溯源回链行为,不是 ChatPanel 内部。
+// ChatPanel 真身依赖 SSE / fetch,这里换成暴露「来源」「收起问答」与本地草稿输入框的替身,
+// 测的是 ReaderPage 自己的溯源回链与跨文档 key 重置行为,不是 ChatPanel 内部。
 vi.mock('../components/ChatPanel', () => ({
-  default: ({ onCite, onClose }: { onCite: (slug: string) => void; onClose?: () => void }) => (
-    <>
-      <button onClick={() => onCite('第一节')}>来源 §第一节</button>
-      <button onClick={onClose}>收起问答</button>
-    </>
-  ),
+  default: ({ docId, onCite, onClose }: { docId: string; onCite: (slug: string) => void; onClose?: () => void }) => {
+    const [draft, setDraft] = useState('')
+    return (
+      <>
+        <input aria-label="问答草稿" data-doc-id={docId} value={draft} onChange={e => setDraft(e.target.value)} />
+        <button onClick={() => onCite('第一节')}>来源 §第一节</button>
+        <button onClick={onClose}>收起问答</button>
+      </>
+    )
+  },
 }))
 
 vi.mock('../api', () => ({
@@ -70,8 +75,22 @@ function tocDrawerOpen(): boolean {
 
 const originalScrollTo = Element.prototype.scrollTo
 
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>()
+  return {
+    get length() { return store.size },
+    clear() { store.clear() },
+    getItem(key: string) { return store.get(key) ?? null },
+    key(index: number) { return [...store.keys()][index] ?? null },
+    removeItem(key: string) { store.delete(key) },
+    setItem(key: string, value: string) { store.set(key, String(value)) },
+  }
+}
+
 beforeEach(() => {
-  localStorage.clear()
+  // Node 26 未传 --localstorage-file 时 globalThis.localStorage 为 undefined,
+  // 这里挂上内存替身供持久化用例读写;不可用/抛异常场景见下方专门的容错用例。
+  vi.stubGlobal('localStorage', createMemoryStorage())
   // happy-dom 没实现元素级 scrollTo,补一个 spy
   Element.prototype.scrollTo = vi.fn()
 })
@@ -235,6 +254,64 @@ describe('ReaderPage — 点目录后高亮不被跳转覆盖', () => {
     fireEvent.wheel(container)
     fireEvent.scroll(container)
     await waitFor(() => expect(expanded()).toEqual(['第二章']))
+  })
+})
+
+describe('ReaderPage — localStorage 容错与切换文档重置', () => {
+  it('localStorage 为 undefined(Node 26 默认环境)时不崩溃,问答默认收起且可正常开关', async () => {
+    vi.stubGlobal('localStorage', undefined)
+    stubMatchMedia(true)
+    renderReader()
+    await screen.findByRole('heading', { name: '第一节' })
+    expect(chatExpanded()).toBe('false')
+
+    const btn = screen.getByRole('button', { name: '问这篇报告' })
+    btn.click()
+    await waitFor(() => expect(chatExpanded()).toBe('true'))
+    btn.click()
+    await waitFor(() => expect(chatExpanded()).toBe('false'))
+  })
+
+  it('localStorage 读写抛异常(无痕模式 / 禁用站点存储)时不崩溃', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem() { throw new DOMException('storage disabled', 'SecurityError') },
+      setItem() { throw new DOMException('storage disabled', 'SecurityError') },
+    })
+    stubMatchMedia(true)
+    renderReader()
+    await screen.findByRole('heading', { name: '第一节' })
+    expect(chatExpanded()).toBe('false')
+
+    const btn = screen.getByRole('button', { name: '问这篇报告' })
+    btn.click()
+    await waitFor(() => expect(chatExpanded()).toBe('true'))
+    btn.click()
+    await waitFor(() => expect(chatExpanded()).toBe('false'))
+  })
+
+  it('切换研报路由时 ChatPanel 按 key={id} 重新挂载,输入框局部草稿被清空', async () => {
+    localStorage.setItem('reader.chatOpen', '1')
+    stubMatchMedia(true)
+    render(
+      <MemoryRouter initialEntries={['/reports/doc-1']}>
+        <Link to="/reports/doc-2">去第二篇</Link>
+        <Routes>
+          <Route path="/reports/:id" element={<ReaderPage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    const draft = await screen.findByLabelText('问答草稿') as HTMLInputElement
+    expect(draft.dataset.docId).toBe('doc-1')
+    fireEvent.change(draft, { target: { value: '第一篇未发出的草稿' } })
+    expect(draft.value).toBe('第一篇未发出的草稿')
+
+    fireEvent.click(screen.getByText('去第二篇'))
+    await waitFor(() => {
+      const nextDraft = screen.getByLabelText('问答草稿') as HTMLInputElement
+      expect(nextDraft.dataset.docId).toBe('doc-2')
+      expect(nextDraft.value).toBe('')
+    })
   })
 })
 
