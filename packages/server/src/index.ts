@@ -27,6 +27,7 @@ import { startDailyScan } from './jobs/dailyScan.js'
 import { registerHttpRoutes } from './http.js'
 
 const app = Fastify({
+  trustProxy: true,
   logger: { transport: { target: 'pino-pretty', options: { colorize: true } } },
 })
 

@@ -158,3 +158,25 @@ test('PUT /llm-config:非字符串 baseURL → 400,不是原生 TypeError', asyn
   assert.equal(body.error, 'invalid_input')
   assert.match(body.message, /baseURL/)
 })
+
+test('POST /llm-config/test:每 60 秒最多 10 次,第 11 次返回 429', async () => {
+  const app = await freshApp()
+  for (let i = 0; i < 10; i++) {
+    const res = await app.inject({ method: 'POST', url: '/api/llm-config/test', payload: {} })
+    assert.equal(res.statusCode, 400, `第 ${i + 1} 次不应被限流`)
+  }
+  const limited = await app.inject({ method: 'POST', url: '/api/llm-config/test', payload: {} })
+  assert.equal(limited.statusCode, 429)
+  assert.deepEqual(limited.json(), { ok: false, reason: '测试过于频繁,请稍后再试' })
+})
+
+test('POST /llm-config/test:非字符串字段返回 400,不抛 TypeError 500', async () => {
+  const app = await freshApp()
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/llm-config/test',
+    payload: { providerId: 123, model: ['x'], apiKey: { bad: true } },
+  })
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.json().ok, false)
+})

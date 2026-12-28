@@ -1,6 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { withModelFallback, isQuotaError, describeLLMError, serverLLMConfig } from './llm.ts'
+import {
+  withModelFallback,
+  isQuotaError,
+  describeLLMError,
+  serverLLMConfig,
+  createSafeUserFetch,
+  probeLLMConfig,
+} from './llm.ts'
+import { BaseURLRejectedError } from './services/providerPresets.ts'
 import Database from 'better-sqlite3'
 import { initSiteSettingsTable, setSetting, deleteSetting, DEFAULT_MODEL_KEY } from './services/siteSettingsStore.ts'
 
@@ -169,4 +177,95 @@ test('serverLLMConfig:anthropic 分支同样吃 override', () => {
   assert.deepEqual(cfg.models, ['claude-haiku-4-5-20251001'])
   delete process.env.ANTHROPIC_API_KEY
   delete process.env.LLM_PROVIDER
+})
+
+test('createSafeUserFetch:拒绝 http:// 与字面量私网 IP', async () => {
+  const safeFetch = createSafeUserFetch()
+  await assert.rejects(() => safeFetch('http://8.8.8.8/v1/chat/completions'), BaseURLRejectedError)
+  await assert.rejects(() => safeFetch('https://127.0.0.1/v1/chat/completions'), BaseURLRejectedError)
+  await assert.rejects(() => safeFetch('https://100.100.100.200/latest'), BaseURLRejectedError)
+  await assert.rejects(() => safeFetch('https://[::1]/v1/chat/completions'), BaseURLRejectedError)
+})
+
+test('createSafeUserFetch:连接瞬间 DNS Rebinding 返回内网 IP 时立即拒绝(无 TOCTOU 窗口)', async () => {
+  const safeFetchPrivate = createSafeUserFetch({
+    lookup: (_host, _opts, cb) => {
+      cb(null, [{ address: '127.0.0.1', family: 4 }])
+    },
+  })
+  await assert.rejects(
+    () => safeFetchPrivate('https://rebind.example.test/v1/chat/completions', { method: 'POST' }),
+    (err: unknown) => err instanceof BaseURLRejectedError && /内网/.test(err.message),
+  )
+
+  // 混合返回公网 + 内网 IP 时同样拒绝
+  const safeFetchMixed = createSafeUserFetch({
+    lookup: (_host, _opts, cb) => {
+      cb(null, [
+        { address: '1.1.1.1', family: 4 },
+        { address: '100.100.100.200', family: 4 },
+      ])
+    },
+  })
+  await assert.rejects(
+    () => safeFetchMixed('https://rebind-mixed.example.test/v1/chat/completions', { method: 'POST' }),
+    BaseURLRejectedError,
+  )
+})
+
+test('createSafeUserFetch & probeLLMConfig:拒绝 30x 重定向 SSRF,且测试探测不重试', async () => {
+  const originalFetch = globalThis.fetch
+  let calls = 0
+  let seenRedirect: RequestRedirect | undefined
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    calls++
+    seenRedirect = init?.redirect
+    return new Response(null, {
+      status: 302,
+      headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+    })
+  }) as typeof fetch
+
+  try {
+    const result = await probeLLMConfig({
+      kind: 'openai',
+      providerId: 'custom',
+      baseURL: 'https://8.8.8.8/v1',
+      models: ['test-model'],
+      apiKey: 'sk-test-secret',
+      source: 'user',
+    })
+    assert.equal(result.ok, false)
+    if (!result.ok) {
+      assert.match(result.reason, /重定向/)
+    }
+    assert.equal(seenRedirect, 'error')
+    assert.equal(calls, 1, 'llm-config/test 应传 maxRetries: 0,不重复打上游')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('createSafeUserFetch:原生 fetch 因 redirect: error 抛 TypeError 时翻译为清晰拒绝错误', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') })
+  }) as typeof fetch
+
+  try {
+    const safeFetch = createSafeUserFetch()
+    await assert.rejects(
+      () => safeFetch('https://8.8.8.8/v1/chat/completions'),
+      (err: unknown) => err instanceof BaseURLRejectedError && /重定向/.test(err.message),
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('describeLLMError:透出 BaseURLRejectedError 及 cause 中的拒绝原因', () => {
+  const direct = new BaseURLRejectedError('baseURL 不允许 HTTP 重定向,已拒绝')
+  assert.equal(describeLLMError(direct), 'baseURL 不允许 HTTP 重定向,已拒绝')
+  const wrapped = Object.assign(new Error('Connection error.'), { cause: direct })
+  assert.equal(describeLLMError(wrapped), 'baseURL 不允许 HTTP 重定向,已拒绝')
 })

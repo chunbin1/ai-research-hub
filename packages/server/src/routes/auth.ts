@@ -6,6 +6,7 @@ import {
   upsertGithubUser,
   upsertGoogleUser,
   getUserById,
+  bumpSessionVersion,
   remaining,
   MESSAGE_LIMIT,
   type User,
@@ -24,6 +25,8 @@ import {
 const AUTH_DISABLED = process.env.AUTH_DISABLED === 'true'
 
 const COOKIE_UID = 'uid'
+const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30
+export const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_SEC * 1000
 
 type Provider = 'github' | 'google'
 
@@ -36,6 +39,7 @@ const DEV_USER: User = {
   message_count: 0,
   unlimited: 1,
   is_admin: 1,
+  session_version: 0,
   created_at: '',
 }
 
@@ -80,7 +84,20 @@ export function currentUser(request: FastifyRequest): User | null {
   if (!raw) return null
   const unsigned = request.unsignCookie(raw)
   if (!unsigned.valid || !unsigned.value) return null
-  return getUserById(unsigned.value)
+
+  const parts = unsigned.value.split('.')
+  if (parts.length !== 3) return null
+  const [uid, expStr, verStr] = parts
+  if (!uid || !/^\d+$/.test(expStr) || !/^\d+$/.test(verStr)) return null
+  const expiresAtMs = Number(expStr)
+  const ver = Number(verStr)
+  if (!Number.isSafeInteger(expiresAtMs) || !Number.isSafeInteger(ver)) return null
+  if (expiresAtMs <= Date.now()) return null
+
+  const user = getUserById(uid)
+  if (!user) return null
+  if ((user.session_version ?? 0) !== ver) return null
+  return user
 }
 
 /** Reply 401 and return null if not logged in; otherwise return the user. */
@@ -197,10 +214,12 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
           nonce: nonce as string,
         }))
 
-      reply.setCookie(COOKIE_UID, user.id, {
+      const expiresAtMs = Date.now() + SESSION_MAX_AGE_MS
+      const sessionVersion = user.session_version ?? 0
+      reply.setCookie(COOKIE_UID, `${user.id}.${expiresAtMs}.${sessionVersion}`, {
         ...cookieBase(),
         signed: true,
-        maxAge: 60 * 60 * 24 * 30,
+        maxAge: SESSION_MAX_AGE_SEC,
       })
       return reply.redirect(`${appUrl()}/`)
     } catch (err) {
@@ -253,8 +272,12 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     return publicUser(user)
   })
 
-  app.post('/auth/logout', async (_request, reply) => {
-    reply.clearCookie(COOKIE_UID, { path: '/' })
+  app.post('/auth/logout', async (request, reply) => {
+    const user = currentUser(request)
+    if (user && !AUTH_DISABLED) {
+      bumpSessionVersion(user.id)
+    }
+    reply.clearCookie(COOKIE_UID, cookieBase())
     return { ok: true }
   })
 }

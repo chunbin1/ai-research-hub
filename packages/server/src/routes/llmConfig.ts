@@ -16,8 +16,12 @@ import {
 } from '../services/llmConfigStore.js'
 import { PRESETS, getPreset, assertPublicBaseURL, BaseURLRejectedError } from '../services/providerPresets.js'
 import { isSecretBoxAvailable } from '../services/secretBox.js'
+import { createRateLimiter } from '../services/rateLimiter.js'
 import { probeLLMConfig, describeLLMError } from '../llm.js'
 import type { LLMConfig } from '../types.js'
+
+const TEST_RATE_WINDOW_MS = 60_000
+const TEST_RATE_MAX = 10
 
 interface SaveBody {
   providerId?: string
@@ -33,6 +37,11 @@ const UNAVAILABLE = {
 }
 
 export const llmConfigRoutes: FastifyPluginAsync = async (app) => {
+  const testLimiter = createRateLimiter({
+    windowMs: TEST_RATE_WINDOW_MS,
+    maxRequests: TEST_RATE_MAX,
+  })
+
   app.get('/llm-config', async (request, reply) => {
     const user = requireUser(request, reply)
     if (!user) return
@@ -75,9 +84,13 @@ export const llmConfigRoutes: FastifyPluginAsync = async (app) => {
     if (!user) return
     if (!isSecretBoxAvailable()) return reply.status(503).send(UNAVAILABLE)
 
-    const body = request.body ?? {}
-    if (!body.providerId) return reply.status(400).send({ error: 'invalid_input', message: '缺少 providerId' })
-    if (!body.model) return reply.status(400).send({ error: 'invalid_input', message: '缺少 model' })
+    const body = (request.body && typeof request.body === 'object' ? request.body : {}) as SaveBody
+    if (typeof body.providerId !== 'string' || !body.providerId) {
+      return reply.status(400).send({ error: 'invalid_input', message: '缺少 providerId' })
+    }
+    if (typeof body.model !== 'string' || !body.model) {
+      return reply.status(400).send({ error: 'invalid_input', message: '缺少 model' })
+    }
     // apiKey/baseURL 若给了非字符串(比如 {"apiKey":123}),后面 encryptSecret /
     // .trim() 会直接抛 Node 原生 TypeError —— 不是 LLMConfigInputError,
     // 不会被下面的 catch 接住,原始报错会一路透给客户端。这里提前挡掉。
@@ -126,7 +139,24 @@ export const llmConfigRoutes: FastifyPluginAsync = async (app) => {
     const user = requireUser(request, reply)
     if (!user) return
 
-    const body = request.body ?? {}
+    if (!testLimiter.consume(user.id).allowed) {
+      return reply.status(429).send({ ok: false, reason: '测试过于频繁,请稍后再试' })
+    }
+
+    const body = (request.body && typeof request.body === 'object' ? request.body : {}) as SaveBody
+    if (body.providerId !== undefined && typeof body.providerId !== 'string') {
+      return reply.status(400).send({ ok: false, reason: 'providerId 必须是字符串' })
+    }
+    if (body.model !== undefined && typeof body.model !== 'string') {
+      return reply.status(400).send({ ok: false, reason: 'model 必须是字符串' })
+    }
+    if (body.apiKey !== undefined && typeof body.apiKey !== 'string') {
+      return reply.status(400).send({ ok: false, reason: 'apiKey 必须是字符串' })
+    }
+    if (body.baseURL !== undefined && body.baseURL !== null && typeof body.baseURL !== 'string') {
+      return reply.status(400).send({ ok: false, reason: 'baseURL 必须是字符串' })
+    }
+
     let config: LLMConfig
 
     if (body.apiKey) {

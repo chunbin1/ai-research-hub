@@ -74,13 +74,20 @@ export class BaseURLRejectedError extends Error {}
 function isPrivateIPv4(ip: string): boolean {
   const parts = ip.split('.').map(Number)
   if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
-  const [a, b] = parts
-  if (a === 0) return true                       // 0.0.0.0/8
-  if (a === 10) return true                      // 10.0.0.0/8
-  if (a === 127) return true                     // 127.0.0.0/8
-  if (a === 169 && b === 254) return true        // 169.254.0.0/16(云元数据端点)
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-  if (a === 192 && b === 168) return true        // 192.168.0.0/16
+  const [a, b, c] = parts
+  if (a === 0) return true                          // 0.0.0.0/8
+  if (a === 10) return true                         // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 (CGNAT / Tailscale / 阿里云元数据 100.100.100.200)
+  if (a === 127) return true                        // 127.0.0.0/8
+  if (a === 169 && b === 254) return true           // 169.254.0.0/16 (云元数据端点)
+  if (a === 172 && b >= 16 && b <= 31) return true  // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true  // 192.0.0.0/24 (IETF 协议保留)
+  if (a === 192 && b === 0 && c === 2) return true  // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 168) return true           // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15 (基准测试)
+  if (a === 198 && b === 51 && c === 100) return true  // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true   // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true                         // 224.0.0.0/4 组播 + 240.0.0.0/4 保留 + 255.255.255.255 广播
   return false
 }
 
@@ -138,14 +145,11 @@ export function isPrivateAddress(ip: string): boolean {
   const groups = expandIPv6Groups(ip.toLowerCase())
   if (!groups) return true // 解析失败,保守拒绝
 
-  // ::(全零,未指定地址)
-  if (groups.every(g => g === 0)) return true
-
-  // ::1(回环),按完整 8 分组比较,不依赖字符串分割
+  // ::/96 (IPv4 兼容地址,包含全零 ::、回环 ::1、以及 ::127.0.0.1 / ::7f00:1 等)
   if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
-      groups[4] === 0 && groups[5] === 0 && groups[6] === 0 && groups[7] === 1) return true
+      groups[4] === 0 && groups[5] === 0) return true
 
-  // v4-mapped:::ffff:a.b.c.d,分组 0-4 全零、分组 5 为 0xffff,后两组还原成 IPv4 再复用现有判断
+  // v4-mapped: ::ffff:a.b.c.d,分组 0-4 全零、分组 5 为 0xffff,后两组还原成 IPv4 再复用现有判断
   if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 &&
       groups[4] === 0 && groups[5] === 0xffff) {
     const g6 = groups[6]
@@ -157,9 +161,19 @@ export function isPrivateAddress(ip: string): boolean {
     return isPrivateIPv4(`${a}.${b}.${c}.${d}`)
   }
 
+  // NAT64: 64:ff9b::/96 (well-known) 与 64:ff9b:1::/48 (local-use)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    if (groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) return true
+    if (groups[2] === 0x0001) return true
+  }
+
   const head = groups[0]
-  if ((head & 0xfe00) === 0xfc00) return true    // fc00::/7  ULA
-  if ((head & 0xffc0) === 0xfe80) return true    // fe80::/10 链路本地
+  if (head === 0x2001 && groups[1] === 0x0000) return true // 2001:0000::/32 Teredo
+  if (head === 0x2001 && groups[1] === 0x0db8) return true // 2001:db8::/32  文档保留段
+  if (head === 0x2002) return true                         // 2002::/16      6to4
+  if ((head & 0xfe00) === 0xfc00) return true              // fc00::/7       ULA
+  if ((head & 0xffc0) === 0xfe80) return true              // fe80::/10      链路本地
+  if ((head & 0xff00) === 0xff00) return true              // ff00::/8       组播
   return false
 }
 

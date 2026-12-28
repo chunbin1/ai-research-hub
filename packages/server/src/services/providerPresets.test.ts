@@ -124,3 +124,65 @@ test('assertPublicBaseURL:http 与畸形 URL 也走同一个拒绝路径', async
   await assert.rejects(() => assertPublicBaseURL('http://1.1.1.1/v1'), BaseURLRejectedError)
   await assert.rejects(() => assertPublicBaseURL('nonsense'), BaseURLRejectedError)
 })
+
+test('isPrivateAddress:补齐的 IPv4 保留段(CGNAT/阿里云元数据/基准测试/TEST-NET/组播与广播)全部拒绝', () => {
+  for (const ip of [
+    // 100.64.0.0/10 (CGNAT / Tailscale / 阿里云元数据)
+    '100.64.0.0', '100.64.0.1', '100.100.100.200', '100.127.255.255',
+    // 198.18.0.0/15
+    '198.18.0.0', '198.18.1.1', '198.19.255.255',
+    // 192.0.0.0/24, 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
+    '192.0.0.1', '192.0.2.1', '198.51.100.42', '203.0.113.99',
+    // >= 224 (组播、保留、广播)
+    '224.0.0.1', '239.255.255.255', '240.0.0.1', '255.255.255.255',
+  ]) {
+    assert.equal(isPrivateAddress(ip), true, `${ip} 应被拒绝`)
+  }
+
+  // 边界外公网 IPv4 放行
+  for (const ip of [
+    '100.63.255.255', '100.128.0.1',
+    '198.17.255.255', '198.20.0.1',
+    '192.0.1.1', '192.0.3.1',
+    '198.51.101.1', '203.0.114.1',
+    '223.255.255.254',
+  ]) {
+    assert.equal(isPrivateAddress(ip), false, `${ip} 应放行`)
+  }
+})
+
+test('isPrivateAddress:补齐的 IPv6 保留段(::/96、NAT64、6to4、Teredo、文档段、组播)全部拒绝', () => {
+  for (const ip of [
+    // IPv4 兼容地址 ::/96
+    '::127.0.0.1', '::7f00:1', '::10.0.0.1', '::8.8.8.8', '0:0:0:0:0:0:7f00:1',
+    // NAT64: 64:ff9b::/96 与 64:ff9b:1::/48
+    '64:ff9b::127.0.0.1', '64:ff9b::7f00:1', '64:ff9b::100.100.100.200',
+    '64:ff9b:1::1', '64:ff9b:1:abcd::1',
+    // 6to4: 2002::/16
+    '2002::1', '2002:7f00:1::1',
+    // Teredo: 2001:0000::/32
+    '2001:0000::1', '2001::1', '2001:0:4136:e378:8000:63bf:3fff:fdd2',
+    // 文档段: 2001:db8::/32
+    '2001:db8::1', '2001:0db8:85a3::8a2e:370:7334',
+    // 组播: ff00::/8
+    'ff00::1', 'ff02::1', 'ffff::1',
+    // v4-mapped 阿里云元数据
+    '::ffff:100.100.100.200', '::ffff:6464:64c8',
+  ]) {
+    assert.equal(isPrivateAddress(ip), true, `${ip} 应被拒绝`)
+  }
+
+  // 公网 IPv6 仍然放行
+  for (const ip of ['2001:4860:4860::8888', '2606:4700:4700::1111', '2400:3200::1']) {
+    assert.equal(isPrivateAddress(ip), false, `${ip} 应放行`)
+  }
+})
+
+test('assertPublicBaseURL:阿里云元数据与 IPv6 兼容/NAT64/6to4 字面量拒绝', async () => {
+  await assert.rejects(() => assertPublicBaseURL('https://100.100.100.200/latest'), BaseURLRejectedError)
+  await assert.rejects(() => assertPublicBaseURL('https://[::127.0.0.1]/v1'), BaseURLRejectedError)
+  await assert.rejects(() => assertPublicBaseURL('https://[64:ff9b::7f00:1]/v1'), BaseURLRejectedError)
+  await assert.rejects(() => assertPublicBaseURL('https://[2002:7f00:1::1]/v1'), BaseURLRejectedError)
+  await assert.rejects(() => assertPublicBaseURL('https://[2001:db8::1]/v1'), BaseURLRejectedError)
+  await assert.rejects(() => assertPublicBaseURL('https://[ff02::1]/v1'), BaseURLRejectedError)
+})

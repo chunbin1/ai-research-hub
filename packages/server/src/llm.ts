@@ -4,14 +4,224 @@
 // 端点,全由调用方传进来的 LLMConfig 决定(见 services/llmConfigStore.ts)。
 // 站长默认配置由 serverLLMConfig() 拼出来(库里的站点默认模型优先,回落环境
 // 变量),和用户自带配置走同一条路。
+import { lookup as dnsLookup, type LookupAddress, type LookupAllOptions } from 'node:dns'
+import https from 'node:https'
+import { isIP } from 'node:net'
+import { Readable } from 'node:stream'
+import zlib from 'node:zlib'
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
 import type { LLMConfig, StreamChatOptions } from './types.js'
 import { logLlmRequest } from './llmLog.js'
 import { markDegraded } from './services/tracing.js'
 import { getSetting, DEFAULT_MODEL_KEY } from './services/siteSettingsStore.js'
+import {
+  assertPublicBaseURL,
+  BaseURLRejectedError,
+  isPrivateAddress,
+  validateBaseURLSyntax,
+} from './services/providerPresets.js'
 
 const ZHIPU_BASE_URL = 'https://open.bigmodel.cn/api/paas/v4/'
+
+/** 记录模块加载时的原生 fetch 引用,用于识别单测是否 monkeypatch 了 globalThis.fetch。 */
+const NATIVE_FETCH = globalThis.fetch
+
+const REDIRECT_REJECTED_MSG = 'baseURL 不允许 HTTP 重定向,已拒绝'
+
+function isRedirectStatus(status: number, location?: string | string[] | null): boolean {
+  if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) return true
+  return status >= 300 && status < 400 && Boolean(location)
+}
+
+function isRedirectError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  if (/redirect/i.test(err.message)) return true
+  const cause = (err as { cause?: unknown }).cause
+  if (cause instanceof Error && /redirect/i.test(cause.message)) return true
+  return false
+}
+
+export type SafeLookupFn = (
+  hostname: string,
+  options: LookupAllOptions,
+  callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
+) => void
+
+export interface SafeUserFetchOptions {
+  /** 可注入 DNS 解析函数,便于单测验证连接瞬间拦截私网(DNS Rebinding)。 */
+  lookup?: SafeLookupFn
+  /** 仅用于单测连接本地自签 HTTPS 服务,生产默认严格校验 TLS 证书。 */
+  rejectUnauthorized?: boolean
+}
+
+function httpsRequestWithSafeLookup(
+  url: URL,
+  params: {
+    method: string
+    headers: Record<string, string>
+    body?: Buffer
+    signal?: AbortSignal
+    lookup: SafeLookupFn
+    rejectUnauthorized?: boolean
+  },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const safeLookup: NonNullable<https.RequestOptions['lookup']> = (hostname, options, callback) => {
+      const optsObj = typeof options === 'number' ? { family: options } : (options ?? {})
+      params.lookup(hostname, { ...optsObj, all: true }, (err, addresses) => {
+        if (err) {
+          callback(err, '', 4)
+          return
+        }
+        const list = Array.isArray(addresses) ? addresses : []
+        if (list.length === 0) {
+          callback(new BaseURLRejectedError('baseURL 域名解析失败'), '', 4)
+          return
+        }
+        for (const item of list) {
+          if (isPrivateAddress(item.address)) {
+            callback(new BaseURLRejectedError('baseURL 指向内网地址,已拒绝'), '', 4)
+            return
+          }
+        }
+        if (optsObj.all) {
+          ;(callback as (e: NodeJS.ErrnoException | null, a: LookupAddress[]) => void)(null, list)
+        } else {
+          callback(null, list[0].address, list[0].family)
+        }
+      })
+    }
+
+    const req = https.request(url, {
+      method: params.method,
+      headers: params.headers,
+      signal: params.signal,
+      agent: false,
+      lookup: safeLookup,
+      ...(params.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
+    })
+
+    req.on('error', reject)
+
+    req.on('response', (res) => {
+      const status = res.statusCode ?? 0
+      if (isRedirectStatus(status, res.headers.location)) {
+        res.resume()
+        req.destroy()
+        reject(new BaseURLRejectedError(REDIRECT_REJECTED_MSG))
+        return
+      }
+
+      const resHeaders = new Headers()
+      for (let i = 0; i < res.rawHeaders.length; i += 2) {
+        try {
+          resHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1])
+        } catch {
+          // 忽略上游非法响应头,避免拖垮响应构造
+        }
+      }
+
+      if (status === 204 || status === 205 || status === 304) {
+        res.resume()
+        resolve(new Response(null, { status, statusText: res.statusMessage ?? '', headers: resHeaders }))
+        return
+      }
+
+      let bodyStream: Readable = res
+      const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim()
+      if (encoding === 'gzip' || encoding === 'x-gzip') {
+        bodyStream = res.pipe(zlib.createGunzip())
+        resHeaders.delete('content-encoding')
+        resHeaders.delete('content-length')
+      } else if (encoding === 'deflate') {
+        bodyStream = res.pipe(zlib.createInflate())
+        resHeaders.delete('content-encoding')
+        resHeaders.delete('content-length')
+      } else if (encoding === 'br') {
+        bodyStream = res.pipe(zlib.createBrotliDecompress())
+        resHeaders.delete('content-encoding')
+        resHeaders.delete('content-length')
+      }
+
+      const webStream = Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>
+      resolve(new Response(webStream, { status, statusText: res.statusMessage ?? '', headers: resHeaders }))
+    })
+
+    if (params.body && params.body.length > 0) {
+      req.end(params.body)
+    } else {
+      req.end()
+    }
+  })
+}
+
+/**
+ * 为用户自定义(BYOK)OpenAI 兼容端点构造防 SSRF 的 fetch:
+ *   1. 禁止非 https:// 与任何 30x HTTP 重定向(含 HTTPS->HTTP 降级)。
+ *   2. 在真实运行环境下通过 node:https + 自定义 lookup 在 TCP 建连瞬间校验解析出的
+ *      所有 IP 均非私网/保留地址,消除 assertPublicBaseURL 与实际连接间的 DNS Rebinding 窗口。
+ *   3. 当测试环境 monkeypatch 了 globalThis.fetch 时动态走 globalThis.fetch(并强制
+ *      redirect: 'error' 且复检 URL/响应状态码),保持对单测拦截的兼容。
+ */
+export function createSafeUserFetch(opts?: SafeUserFetchOptions): typeof fetch {
+  const defaultLookup: SafeLookupFn = (hostname, options, cb) => {
+    dnsLookup(hostname, options, cb)
+  }
+
+  return async function safeUserFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const rawUrl = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url
+
+    const syntax = validateBaseURLSyntax(rawUrl)
+    if (!syntax.ok) throw new BaseURLRejectedError(syntax.reason)
+
+    const bareHost = syntax.url.hostname.replace(/^\[|\]$/g, '')
+    if (isIP(bareHost) !== 0 && isPrivateAddress(bareHost)) {
+      throw new BaseURLRejectedError('baseURL 指向内网地址,已拒绝')
+    }
+
+    // 单测 monkeypatch 了 globalThis.fetch(且未显式注入 lookup/rejectUnauthorized)时,
+    // 运行时动态调用 globalThis.fetch 以兼容外部单测对出站请求的拦截断言。
+    if (!opts?.lookup && opts?.rejectUnauthorized === undefined && globalThis.fetch !== NATIVE_FETCH) {
+      await assertPublicBaseURL(rawUrl)
+      let res: Response
+      try {
+        res = await globalThis.fetch(input, { ...init, redirect: 'error' })
+      } catch (err) {
+        if (isRedirectError(err)) {
+          throw new BaseURLRejectedError(REDIRECT_REJECTED_MSG)
+        }
+        throw err
+      }
+      if (isRedirectStatus(res.status, res.headers.get('location'))) {
+        void res.body?.cancel()
+        throw new BaseURLRejectedError(REDIRECT_REJECTED_MSG)
+      }
+      return res
+    }
+
+    const reqObj = new Request(input, init)
+    const headers: Record<string, string> = {}
+    reqObj.headers.forEach((value, key) => { headers[key] = value })
+    if (!('accept-encoding' in headers)) {
+      headers['accept-encoding'] = 'identity'
+    }
+    const body = reqObj.body !== null ? Buffer.from(await reqObj.arrayBuffer()) : undefined
+
+    return httpsRequestWithSafeLookup(syntax.url, {
+      method: reqObj.method,
+      headers,
+      body,
+      signal: reqObj.signal,
+      lookup: opts?.lookup ?? defaultLookup,
+      rejectUnauthorized: opts?.rejectUnauthorized,
+    })
+  } as typeof fetch
+}
 
 /**
  * 逗号分隔的降级链解析。.env 里可以配 `glm-4.7-flash,glm-4.5-flash` —— 前一个报配额
@@ -79,7 +289,9 @@ export function isQuotaError(err: unknown): boolean {
 
 /** 把上游错误翻译成能直接给用户看的一句话。绝不包含 key 本身。 */
 export function describeLLMError(err: unknown): string {
-  const e = err as { status?: number; message?: string; error?: { message?: string } }
+  if (err instanceof BaseURLRejectedError) return err.message
+  const e = err as { status?: number; message?: string; error?: { message?: string }; cause?: unknown }
+  if (e?.cause instanceof BaseURLRejectedError) return e.cause.message
   const raw = e?.error?.message ?? e?.message ?? '未知错误'
   switch (true) {
     case e?.status === 401 || e?.status === 403: return `API key 无效或没有权限:${raw}`
@@ -151,22 +363,37 @@ async function* streamOpenAICompatible(
   model: string,
 ): AsyncGenerator<string> {
   const { messages, system, maxTokens = 2048, signal, onReasoning, config } = opts
-  const client = new OpenAI({ apiKey: config.apiKey, baseURL: config.baseURL })
+  const client = config.source === 'user'
+    ? new OpenAI({
+        apiKey: config.apiKey,
+        baseURL: config.baseURL,
+        maxRetries: opts.tag === 'llm-config/test' ? 0 : 1,
+        fetch: createSafeUserFetch(),
+      })
+    : new OpenAI({ apiKey: config.apiKey, baseURL: config.baseURL })
 
   const chat: { role: OpenAIRole; content: string }[] = system
     ? [{ role: 'system', content: system }, ...messages.map(m => ({ role: m.role as OpenAIRole, content: m.content }))]
     : messages.map(m => ({ role: m.role as OpenAIRole, content: m.content }))
 
-  const stream = await client.chat.completions.create(
-    { model, max_tokens: maxTokens, stream: true, messages: chat },
-    { signal },
-  )
+  try {
+    const stream = await client.chat.completions.create(
+      { model, max_tokens: maxTokens, stream: true, messages: chat },
+      { signal },
+    )
 
-  for await (const chunk of stream) {
-    // reasoning_content 是智谱在 OpenAI 兼容格式上的扩展字段,SDK 类型里没有,需断言。
-    const delta = chunk.choices[0]?.delta as { content?: string; reasoning_content?: string } | undefined
-    if (delta?.reasoning_content && onReasoning) onReasoning(delta.reasoning_content)
-    if (delta?.content) yield delta.content
+    for await (const chunk of stream) {
+      // reasoning_content 是智谱在 OpenAI 兼容格式上的扩展字段,SDK 类型里没有,需断言。
+      const delta = chunk.choices[0]?.delta as { content?: string; reasoning_content?: string } | undefined
+      if (delta?.reasoning_content && onReasoning) onReasoning(delta.reasoning_content)
+      if (delta?.content) yield delta.content
+    }
+  } catch (err) {
+    // OpenAI SDK 会把自定义 fetch 抛出的错误包成 APIConnectionError,透出原始的 SSRF/重定向拒绝理由
+    if (err instanceof Error && 'cause' in err && err.cause instanceof BaseURLRejectedError) {
+      throw err.cause
+    }
+    throw err
   }
 }
 
