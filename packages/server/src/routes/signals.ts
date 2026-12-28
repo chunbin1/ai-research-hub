@@ -16,6 +16,7 @@ import { scanAll, isSignalsEnabled } from '../services/signals/scanner.js'
 import { syncWatchlistFromAllDocuments } from '../services/signals/watchlistSync.js'
 import { probeSymbol, ProbeError } from '../services/signals/probeSymbol.js'
 import { YahooError, type SymbolSearchHit } from '../services/market/yahooClient.js'
+import { normalizeSymbol } from '../services/market/symbol.js'
 import { searchSymbols } from '../services/market/symbolSearch.js'
 import { signalBoard, daysAgoIso } from '../services/signals/board.js'
 
@@ -135,10 +136,20 @@ export const signalRoutes: FastifyPluginAsync<SignalsRoutesOptions> = async (app
     if (typeof raw !== 'string' || !raw.trim()) {
       return reply.status(400).send({ error: 'invalid_input', message: 'symbol 不能为空' })
     }
-    const symbol = raw.trim()
     if (market !== 'US' && market !== 'HK') {
       return reply.status(400).send({ error: 'invalid_input', message: 'market 只能是 US 或 HK' })
     }
+    let norm = normalizeSymbol(raw)
+    if (!norm) {
+      const bare = raw.trim().toUpperCase()
+      if (/^[A-Z]{1,5}$/.test(bare)) {
+        norm = { symbol: bare, market: 'US' }
+      }
+    }
+    if (!norm || norm.market !== market) {
+      return reply.status(400).send({ error: 'invalid_input', message: '代码格式不合法或与市场不匹配' })
+    }
+    const symbol = norm.symbol
     // listWatchlist 只返回未删除的行 —— 在列表里说明是真正的重复,而不是曾被删除
     if (listWatchlist().some(e => e.symbol === symbol)) {
       return reply.status(409).send({ error: 'already_listed', message: `${symbol} 已在自选股中` })

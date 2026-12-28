@@ -25,11 +25,11 @@ function sideOf(symbol: string, timeframe: Timeframe) {
     stopLine: state.stop_line,
     closeAdj: state.close_adj,
     atr: state.atr,
-    distPct: (state.close_adj - state.stop_line) / state.stop_line * 100,
+    distPct: state.close_adj > 0 ? (state.close_adj - state.stop_line) / state.close_adj * 100 : 0,
     flipDate: flip?.bar_date ?? null,
     flipPrice: flip?.price ?? null,
     heldDays: flip ? diffDays(flip.bar_date, state.bar_date) : null,
-    sinceFlipPct: flip ? (state.close_adj - flip.price) / flip.price * 100 : null,
+    sinceFlipPct: flip && flip.price > 0 ? (state.close_adj - flip.price) / flip.price * 100 : null,
   }
 }
 

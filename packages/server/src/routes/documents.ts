@@ -10,6 +10,8 @@ import {
 import { upsertChunks, deleteByDocId, isDocVectorAvailable, stampLegacy } from '../services/documentVector.js'
 import { deleteChunkFts } from '../services/chunkFts.js'
 import { deleteIndexState } from '../services/indexState.js'
+import { deleteMessagesByDoc } from '../services/chatStore.js'
+import { deleteEvalByDoc } from '../services/evalStore.js'
 import { listVersions, latestVersion, deleteVersions } from '../services/versionStore.js'
 import { createVersion, SameContentError, type VersionDeps } from '../services/documentVersion.js'
 import { inferKind, isReportKind, type ReportKind } from '../services/reportKind.js'
@@ -113,7 +115,13 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
       size_bytes: Buffer.byteLength(up.md, 'utf8'),
       chunk_count: chunks.length,
     })
-    await addVersion(doc.id, up)
+    try {
+      await addVersion(doc.id, up)
+    } catch (err) {
+      deleteRawMarkdown(doc.id)
+      deleteDocument(doc.id)
+      throw err
+    }
     return { document: getDocument(doc.id) }
   })
 
@@ -207,6 +215,8 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
     await deleteByDocId(doc.id)
     deleteChunkFts(getDb(), doc.id)
     deleteIndexState(getDb(), doc.id)
+    deleteMessagesByDoc(doc.id)
+    deleteEvalByDoc(doc.id)
     deleteVersions(getDb(), doc.id)
     deleteRawMarkdown(doc.id)
     deleteDocument(doc.id)

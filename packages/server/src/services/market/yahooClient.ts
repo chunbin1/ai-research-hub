@@ -34,11 +34,23 @@ export interface YahooDeps {
   fetchImpl?: typeof fetch
   nowMs?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** 单次 Yahoo 请求超时(毫秒)。默认 10000,测试可缩短。 */
+  timeoutMs?: number
   /** 中文 smartbox 单次请求超时(毫秒)。默认 3000,测试可缩短。 */
   cnTimeoutMs?: number
 }
 
+const DEFAULT_TIMEOUT_MS = 10_000
 const RETRY_DELAYS = [1000, 2000]
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  return err.name === 'AbortError' || err.name === 'TimeoutError'
+}
+
+function isPositiveFinite(x: unknown): x is number {
+  return typeof x === 'number' && Number.isFinite(x) && x > 0
+}
 
 /** 时间戳 → UTC 日期。美股 bar 是 13:30 UTC、港股是 01:30 UTC,UTC 日期都等于当地交易日。 */
 function utcDate(tsSeconds: number): string {
@@ -49,6 +61,7 @@ export async function fetchDailyQuotes(symbol: string, deps: YahooDeps = {}): Pr
   const doFetch = deps.fetchImpl ?? fetch
   const nowMs = deps.nowMs ?? Date.now
   const sleep = deps.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms)))
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`
     + '?interval=1d&range=5y&includeAdjustedClose=true'
@@ -56,7 +69,17 @@ export async function fetchDailyQuotes(symbol: string, deps: YahooDeps = {}): Pr
   let res: Response | null = null
   for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
     // 不带 User-Agent 会被 Yahoo 直接 429
-    res = await doFetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
+    try {
+      res = await doFetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      if (isAbortOrTimeoutError(err)) {
+        throw new YahooError(`${symbol}: 请求超时`, 'bad_response')
+      }
+      throw err
+    }
     if (res.status === 404) throw new YahooError(`${symbol}: 代码不存在`, 'not_found')
     if (res.status !== 429) break
     if (attempt === RETRY_DELAYS.length) {
@@ -96,9 +119,8 @@ export async function fetchDailyQuotes(symbol: string, deps: YahooDeps = {}): Pr
     const adj = adjclose[i]
     const high = quote.high[i]
     const low = quote.low[i]
-    // 四个字段任缺其一就整根跳过 —— JS 里 null 参与算术会静默变 0,
-    // 只挡 close 的话,high/low 为 null 会让整根价格塌成 0 流进引擎。
-    if (close == null || adj == null || high == null || low == null) continue
+    // 四个字段必须全部为有限正数 —— 防止 null / 0 / 负数 / NaN 污染复权因子和递归 SuperTrend。
+    if (!isPositiveFinite(close) || !isPositiveFinite(adj) || !isPositiveFinite(high) || !isPositiveFinite(low)) continue
     const date = utcDate(result.timestamp[i])
     const factor = adj / close
     bars.push({
@@ -206,12 +228,23 @@ export async function searchYahooSymbols(
 
   const doFetch = deps.fetchImpl ?? fetch
   const sleep = deps.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms)))
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const url = 'https://query1.finance.yahoo.com/v1/finance/search'
     + `?q=${encodeURIComponent(q)}&quotesCount=12&newsCount=0`
 
   let res: Response | null = null
   for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
-    res = await doFetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
+    try {
+      res = await doFetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      if (isAbortOrTimeoutError(err)) {
+        throw new YahooError(`搜索「${q}」: 请求超时`, 'bad_response')
+      }
+      throw err
+    }
     if (res.status === 404) return []
     // 纯中文（「智谱」「腾讯」）会被判成 Invalid Search Query 并 400。
     // 这不是故障:这个接口不索引中文简称。当空结果,交给上层补另一路数据源。

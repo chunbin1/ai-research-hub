@@ -8,7 +8,9 @@ import { logLlmRequest } from '../llmLog.js'
 // the scorer can be moved separately. The default is now the free tier — set
 // ZHIPU_JUDGE_MODEL to a stronger model when scoring accuracy matters more
 // than cost.
-const MODEL = process.env.ZHIPU_JUDGE_MODEL ?? 'glm-4.7-flash'
+function getJudgeModel(): string {
+  return process.env.ZHIPU_JUDGE_MODEL ?? 'glm-4.7-flash'
+}
 
 function getClient(): OpenAI {
   return new OpenAI({
@@ -99,16 +101,20 @@ const MAX_RETRIES = 5
  * ultimately fails, all three metrics degrade to 0 with the error text.
  */
 async function callMergedJudge(prompt: string): Promise<LLMMetricScores> {
-  logLlmRequest('eval/judge', { model: MODEL, messages: [{ role: 'user', content: prompt }] })
+  const model = getJudgeModel()
+  logLlmRequest('eval/judge', { model, messages: [{ role: 'user', content: prompt }] })
   let lastErr: unknown
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
-      const completion = await throttledCompletion(() =>
-        getClient().chat.completions.create({
-          model: MODEL,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0,
-        }),
+      const completion = await throttledCompletion((signal) =>
+        getClient().chat.completions.create(
+          {
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature: 0,
+          },
+          { signal },
+        ),
       )
       const raw = completion.choices[0]?.message?.content ?? ''
       const u = completion.usage

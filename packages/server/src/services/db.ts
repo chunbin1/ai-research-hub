@@ -14,6 +14,7 @@ export function initDb(): DB {
   mkdirSync(dirname(DB_PATH), { recursive: true })
   _db = new Database(DB_PATH)
   _db.pragma('journal_mode = WAL')
+  _db.pragma('foreign_keys = ON')
   return _db
 }
 

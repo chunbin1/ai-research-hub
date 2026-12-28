@@ -75,13 +75,20 @@ function report429(): void {
 // forever — the SDK's default timeout is far too long. Abort after this.
 const CALL_TIMEOUT_MS = 90_000
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const ac = new AbortController()
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new TimeoutError(ms)), ms)
-    p.then(
-      v => { clearTimeout(timer); resolve(v) },
-      e => { clearTimeout(timer); reject(e) },
-    )
+    const timer = setTimeout(() => {
+      const err = new TimeoutError(ms)
+      ac.abort(err)
+      reject(err)
+    }, ms)
+    Promise.resolve()
+      .then(() => fn(ac.signal))
+      .then(
+        v => { clearTimeout(timer); resolve(v) },
+        e => { clearTimeout(timer); reject(e) },
+      )
   })
 }
 
@@ -89,20 +96,23 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
  * Run an LLM call through the adaptive throttle, with a hard timeout.
  *
  * - waits for the pacing slot
- * - aborts the call if it hangs past CALL_TIMEOUT_MS
+ * - aborts the call via AbortSignal if it hangs past timeoutMs
  * - timeout and 429 both trigger backoff (interval grows); the caller's
  *   retry loop then retries
  * - success shrinks the interval
  */
-export async function throttledCompletion<T>(fn: () => Promise<T>): Promise<T> {
+export async function throttledCompletion<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = CALL_TIMEOUT_MS,
+): Promise<T> {
   await acquireSlot()
   try {
-    const result = await withTimeout(fn(), CALL_TIMEOUT_MS)
+    const result = await withTimeout(fn, timeoutMs)
     reportSuccess()
     return result
   } catch (err) {
     if (err instanceof TimeoutError) {
-      console.error(`[throttle] 请求超时 ${CALL_TIMEOUT_MS / 1000}s，按限流处理并退避`)
+      console.error(`[throttle] 请求超时 ${timeoutMs / 1000}s，按限流处理并退避`)
       report429()
     } else if (isRateLimit(err)) {
       report429()

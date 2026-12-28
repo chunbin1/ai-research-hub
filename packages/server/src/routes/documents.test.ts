@@ -18,6 +18,8 @@ const { initDocumentTable } = await import('../services/documentStore.ts')
 const { initChunkFtsTable, searchBm25 } = await import('../services/chunkFts.ts')
 const { initIndexStateTable, getIndexState, planRetrieval } = await import('../services/indexState.ts')
 const { initWatchlistTable } = await import('../services/watchlistStore.ts')
+const { initChatTable, appendMessage, getMessages } = await import('../services/chatStore.ts')
+const { initEvalTables, createRun, insertResult, finishRun, getLatestRunByDoc, getResults } = await import('../services/evalStore.ts')
 const { documentRoutes } = await import('./documents.ts')
 
 const db = initDb()
@@ -25,6 +27,8 @@ initDocumentTable(db)
 initChunkFtsTable(db)
 initIndexStateTable(db)
 initWatchlistTable(db)
+initChatTable(db)
+initEvalTables(db)
 
 const app = fastify()
 await app.register(multipart)
@@ -116,15 +120,23 @@ test('给不存在的文档传新版本返回 404', async () => {
   assert.equal(res.statusCode, 404)
 })
 
-test('删除文档清掉所有版本', async () => {
+test('删除文档清掉所有版本、对话记录与评测记录', async () => {
   const doc = await upload()
   await app.inject({ method: 'POST', url: `/api/documents/${doc.id}/versions`, ...form('tx.md', V2) })
+  appendMessage('u1', doc.id, { role: 'user', content: '毛利率多少？' })
+  const runId = createRun(doc.id, 2)
+  insertResult(runId, { question: 'q', expected: 'e', retrieved_sections: '[]', answer: 'a', recall: 1, precision: 1, faithfulness: 1, relevancy: 1, reasoning: '{}' })
+  finishRun(runId, { recall: 1, precision: 1, faithfulness: 1, relevancy: 1 })
+
   const del = await app.inject({ method: 'DELETE', url: `/api/documents/${doc.id}` })
   assert.equal(del.statusCode, 200)
   assert.equal((await app.inject({ method: 'GET', url: `/api/documents/${doc.id}` })).statusCode, 404)
   assert.equal(getIndexState(db, doc.id, 1), null)
   assert.equal(getIndexState(db, doc.id, 2), null)
   assert.equal(searchBm25(db, doc.id, '毛利率', 10).length, 0)
+  assert.equal(getMessages('u1', doc.id).length, 0)
+  assert.equal(getLatestRunByDoc(doc.id), null)
+  assert.equal(getResults(runId).length, 0)
   const { n } = db.prepare('SELECT count(*) AS n FROM document_versions WHERE doc_id = ?').get(doc.id) as { n: number }
   assert.equal(n, 0)
 })

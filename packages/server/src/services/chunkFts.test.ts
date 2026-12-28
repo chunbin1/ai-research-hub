@@ -42,6 +42,17 @@ test('查询里的双引号被转义,不会破坏 MATCH 表达式', () => {
   assert.ok(toMatchExpr('各环节"生意"')?.includes('""'))
 })
 
+test('超长查询截断 trigram 上限，避免生成海量 OR 子句', () => {
+  const longQuery = Array.from({ length: 1000 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('')
+  const expr = toMatchExpr(longQuery)!
+  const count = expr.split(' OR ').length
+  assert.ok(count > 0 && count <= 180, `期望 <= 180 个 trigram，实际 ${count}`)
+
+  const db = freshDb()
+  upsertChunkFts(db, 'd1', 'g1', [chunk(0, 'A', longQuery.slice(0, 50))])
+  assert.equal(searchBm25(db, 'd1', longQuery, 10).length, 1)
+})
+
 // ---------- FTS 读写 ----------
 
 test('写入后能按关键词查到', () => {

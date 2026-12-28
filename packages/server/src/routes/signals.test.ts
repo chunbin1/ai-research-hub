@@ -87,10 +87,27 @@ test('GET /signals 返回日周状态与派生指标', async () => {
   assert.equal(row.weekly.trend, -1)
   assert.equal(row.divergent, true)              // 日多周空
   assert.equal(row.sourceDoc.id, 'doc_1')
-  // 距止损:(134.19 - 119.36) / 119.36 * 100
-  assert.ok(Math.abs(row.daily.distPct - 12.425) < 0.01)
+  // 距止损:(134.19 - 119.36) / 134.19 * 100 ≈ 11.0515
+  assert.ok(Math.abs(row.daily.distPct - 11.0515) < 0.01)
   // 翻转后涨跌:(134.19 - 131.11) / 131.11 * 100
   assert.ok(Math.abs(row.daily.sinceFlipPct - 2.349) < 0.01)
+})
+
+test('stop_line <= 0 时 distPct 仍为有限值，flip.price <= 0 时 sinceFlipPct 为 null', async () => {
+  const { app } = await freshApp()
+  addWatchlistEntry({ symbol: 'ZERO', market: 'US', sourceDoc: null, sourceText: null })
+  replaceStates('ZERO', '1d', [
+    { symbol: 'ZERO', timeframe: '1d', bar_date: '2026-08-20', trend: 1, stop_line: 0, close_adj: 50, close_raw: 50, atr: 2 },
+  ])
+  replaceEvents('ZERO', '1d', [
+    { symbol: 'ZERO', timeframe: '1d', bar_date: '2026-08-01', direction: 1, price: 0 },
+  ])
+  const res = await app.inject({ method: 'GET', url: '/api/signals' })
+  assert.equal(res.statusCode, 200)
+  const row = res.json().rows[0]
+  assert.equal(Number.isFinite(row.daily.distPct), true)
+  assert.equal(row.daily.distPct, 100)
+  assert.equal(row.daily.sinceFlipPct, null)
 })
 
 test('没有状态的票也出现在列表里,状态字段为 null', async () => {
@@ -221,12 +238,29 @@ test('symbol 前后空白要 trim,不能绕过 409 建出第二行', async () =>
   assert.equal(listWatchlist().length, 1)
 })
 
-test('POST /signals/watchlist 校验入参', async () => {
+test('POST /signals/watchlist 校验入参并归一化代码', async () => {
   const { app } = await freshApp()
-  for (const payload of [{}, { symbol: 'RKLB' }, { symbol: '', market: 'US' }, { symbol: 'RKLB', market: 'CN' }]) {
+  for (const payload of [
+    {},
+    { symbol: 'RKLB' },
+    { symbol: '', market: 'US' },
+    { symbol: 'RKLB', market: 'CN' },
+    { symbol: '002466', market: 'HK' },
+    { symbol: '002466', market: 'US' },
+    { symbol: '0700.HK', market: 'US' },
+    { symbol: 'RKLB', market: 'HK' },
+  ]) {
     const res = await app.inject({ method: 'POST', url: '/api/signals/watchlist', payload })
     assert.equal(res.statusCode, 400, `payload ${JSON.stringify(payload)} 应该 400`)
   }
+
+  const hkRes = await app.inject({ method: 'POST', url: '/api/signals/watchlist', payload: { symbol: '700.hk', market: 'HK' } })
+  assert.equal(hkRes.statusCode, 200)
+  assert.equal(listWatchlist().find(e => e.symbol === '0700.HK')?.market, 'HK')
+
+  const usRes = await app.inject({ method: 'POST', url: '/api/signals/watchlist', payload: { symbol: 'rklb', market: 'US' } })
+  assert.equal(usRes.statusCode, 200)
+  assert.equal(listWatchlist().find(e => e.symbol === 'RKLB')?.market, 'US')
 })
 
 test('DELETE 软删除并清掉两个周期的日志与事件', async () => {

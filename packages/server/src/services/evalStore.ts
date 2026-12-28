@@ -128,12 +128,27 @@ export function getResults(runId: string): EvalResultRow[] {
   return db().prepare('SELECT * FROM eval_results WHERE run_id=? ORDER BY created_at ASC').all(runId) as EvalResultRow[]
 }
 
+/** 删除某篇研报下的全部评测记录（先删子表 eval_results，再删 eval_runs）。 */
+export function deleteEvalByDoc(docId: string): void {
+  if (!_db) return
+  const d = _db
+  d.transaction(() => {
+    d.prepare('DELETE FROM eval_results WHERE run_id IN (SELECT id FROM eval_runs WHERE doc_id = ?)').run(docId)
+    d.prepare('DELETE FROM eval_runs WHERE doc_id = ?').run(docId)
+  })()
+}
+
 /** 每个 doc 的最新 run 里,取 status='done' 的,算全站平均。 */
 export function aggregateStats(): { docsEvaluated: number; avgRecall: number; avgPrecision: number; avgFaithfulness: number; avgRelevancy: number } {
+  const hasDocsTable = !!db()
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents'")
+    .get()
+  const docJoin = hasDocsTable ? 'JOIN documents d ON d.id = r.doc_id' : ''
   const rows = db().prepare(`
     SELECT r.* FROM eval_runs r
     JOIN (SELECT doc_id, MAX(started_at) AS mx FROM eval_runs GROUP BY doc_id) latest
       ON r.doc_id = latest.doc_id AND r.started_at = latest.mx
+    ${docJoin}
     WHERE r.status='done'
   `).all() as EvalRunRow[]
   const n = rows.length
