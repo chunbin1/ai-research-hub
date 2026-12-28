@@ -5,9 +5,10 @@
 // 站长默认配置由 serverLLMConfig() 拼出来(库里的站点默认模型优先,回落环境
 // 变量),和用户自带配置走同一条路。
 import { lookup as dnsLookup, type LookupAddress, type LookupAllOptions } from 'node:dns'
+import type { ClientRequest, IncomingMessage } from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
-import { Readable } from 'node:stream'
+import { pipeline, Readable, Transform } from 'node:stream'
 import zlib from 'node:zlib'
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
@@ -28,6 +29,8 @@ const ZHIPU_BASE_URL = 'https://open.bigmodel.cn/api/paas/v4/'
 const NATIVE_FETCH = globalThis.fetch
 
 const REDIRECT_REJECTED_MSG = 'baseURL 不允许 HTTP 重定向,已拒绝'
+const RESPONSE_TOO_LARGE_MSG = '上游响应体积超出限制,已拒绝'
+export const MAX_USER_RESPONSE_BYTES = 16 * 1024 * 1024
 
 function isRedirectStatus(status: number, location?: string | string[] | null): boolean {
   if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) return true
@@ -51,8 +54,121 @@ export type SafeLookupFn = (
 export interface SafeUserFetchOptions {
   /** 可注入 DNS 解析函数,便于单测验证连接瞬间拦截私网(DNS Rebinding)。 */
   lookup?: SafeLookupFn
-  /** 仅用于单测连接本地自签 HTTPS 服务,生产默认严格校验 TLS 证书。 */
-  rejectUnauthorized?: boolean
+  /** 单次响应解压后的最大字节数,默认 16 MiB(防压缩炸弹 OOM)。 */
+  maxResponseBytes?: number
+}
+
+function createResponseSizeLimiter(maxBytes: number): Transform {
+  let totalBytes = 0
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      const size = Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(String(chunk))
+      totalBytes += size
+      if (totalBytes > maxBytes) {
+        callback(new BaseURLRejectedError(RESPONSE_TOO_LARGE_MSG))
+        return
+      }
+      callback(null, chunk)
+    },
+  })
+}
+
+/**
+ * 将 Node HTTP/HTTPS 响应包装成标准 Web Response:
+ *   - 拒绝 30x 重定向;
+ *   - 若上游带 gzip/deflate/br 压缩,用 stream.pipeline 串接解压流与体积上限 Transform,
+ *     防止压缩炸弹 OOM、res 未捕获 error 击穿进程、或客户端 abort/上游断连时 zlib 挂起;
+ *   - 消费者 cancel 流(如 probeLLMConfig 读首块即 break)时主动销毁底层 req 释放连接。
+ */
+export function wrapUpstreamResponse(
+  res: IncomingMessage,
+  req: ClientRequest,
+  opts: { maxResponseBytes?: number; signal?: AbortSignal } = {},
+): Response {
+  const status = res.statusCode ?? 0
+  if (isRedirectStatus(status, res.headers.location)) {
+    res.resume()
+    req.destroy()
+    throw new BaseURLRejectedError(REDIRECT_REJECTED_MSG)
+  }
+
+  const resHeaders = new Headers()
+  for (let i = 0; i < res.rawHeaders.length; i += 2) {
+    try {
+      resHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1])
+    } catch {
+      // 忽略上游非法响应头,避免拖垮响应构造
+    }
+  }
+
+  if (status === 204 || status === 205 || status === 304) {
+    res.resume()
+    return new Response(null, { status, statusText: res.statusMessage ?? '', headers: resHeaders })
+  }
+
+  const maxBytes = opts.maxResponseBytes ?? MAX_USER_RESPONSE_BYTES
+  const limiter = createResponseSizeLimiter(maxBytes)
+
+  let decompressor: Transform | null = null
+  const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim()
+  if (encoding === 'gzip' || encoding === 'x-gzip') {
+    decompressor = zlib.createGunzip()
+    resHeaders.delete('content-encoding')
+    resHeaders.delete('content-length')
+  } else if (encoding === 'deflate') {
+    decompressor = zlib.createInflate()
+    resHeaders.delete('content-encoding')
+    resHeaders.delete('content-length')
+  } else if (encoding === 'br') {
+    decompressor = zlib.createBrotliDecompress()
+    resHeaders.delete('content-encoding')
+    resHeaders.delete('content-length')
+  }
+
+  // pipeline 将 res -> (decompressor) -> limiter 的错误与销毁双向绑定:
+  // 任何环节报错、限流超限或下游 cancel 都会销毁整条管道且不会触发 uncaughtException。
+  if (decompressor) {
+    pipeline(res, decompressor, limiter, () => {})
+  } else {
+    pipeline(res, limiter, () => {})
+  }
+
+  const destroyBody = (err: Error) => {
+    if (!limiter.destroyed) limiter.destroy(err)
+  }
+  const onReqError = (err: Error) => destroyBody(err)
+  const onResAborted = () => destroyBody(new Error('Upstream response aborted'))
+  const onAbort = () => {
+    const reason = opts.signal?.reason instanceof Error
+      ? opts.signal.reason
+      : new DOMException('Aborted', 'AbortError')
+    destroyBody(reason as Error)
+    if (!req.destroyed) req.destroy()
+  }
+
+  req.on('error', onReqError)
+  res.on('aborted', onResAborted)
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      onAbort()
+    } else {
+      opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+
+  // 无论正常结束、报错还是消费者提前 cancel(如 probeLLMConfig 首块 break),
+  // 都清理监听器并在响应未完成时销毁底层请求释放 socket。
+  limiter.once('close', () => {
+    req.off('error', onReqError)
+    res.off('aborted', onResAborted)
+    opts.signal?.removeEventListener('abort', onAbort)
+    if (!res.complete && !req.destroyed) {
+      req.destroy()
+    }
+  })
+
+  const webStream = Readable.toWeb(limiter) as unknown as ReadableStream<Uint8Array>
+  return new Response(webStream, { status, statusText: res.statusMessage ?? '', headers: resHeaders })
 }
 
 function httpsRequestWithSafeLookup(
@@ -63,10 +179,17 @@ function httpsRequestWithSafeLookup(
     body?: Buffer
     signal?: AbortSignal
     lookup: SafeLookupFn
-    rejectUnauthorized?: boolean
+    maxResponseBytes?: number
   },
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
+    let settled = false
+    const safeReject = (err: unknown) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+
     const safeLookup: NonNullable<https.RequestOptions['lookup']> = (hostname, options, callback) => {
       const optsObj = typeof options === 'number' ? { family: options } : (options ?? {})
       params.lookup(hostname, { ...optsObj, all: true }, (err, addresses) => {
@@ -99,53 +222,21 @@ function httpsRequestWithSafeLookup(
       signal: params.signal,
       agent: false,
       lookup: safeLookup,
-      ...(params.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
     })
 
-    req.on('error', reject)
+    req.on('error', safeReject)
 
     req.on('response', (res) => {
-      const status = res.statusCode ?? 0
-      if (isRedirectStatus(status, res.headers.location)) {
-        res.resume()
-        req.destroy()
-        reject(new BaseURLRejectedError(REDIRECT_REJECTED_MSG))
-        return
+      try {
+        const response = wrapUpstreamResponse(res, req, {
+          maxResponseBytes: params.maxResponseBytes,
+          signal: params.signal,
+        })
+        settled = true
+        resolve(response)
+      } catch (err) {
+        safeReject(err)
       }
-
-      const resHeaders = new Headers()
-      for (let i = 0; i < res.rawHeaders.length; i += 2) {
-        try {
-          resHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1])
-        } catch {
-          // 忽略上游非法响应头,避免拖垮响应构造
-        }
-      }
-
-      if (status === 204 || status === 205 || status === 304) {
-        res.resume()
-        resolve(new Response(null, { status, statusText: res.statusMessage ?? '', headers: resHeaders }))
-        return
-      }
-
-      let bodyStream: Readable = res
-      const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim()
-      if (encoding === 'gzip' || encoding === 'x-gzip') {
-        bodyStream = res.pipe(zlib.createGunzip())
-        resHeaders.delete('content-encoding')
-        resHeaders.delete('content-length')
-      } else if (encoding === 'deflate') {
-        bodyStream = res.pipe(zlib.createInflate())
-        resHeaders.delete('content-encoding')
-        resHeaders.delete('content-length')
-      } else if (encoding === 'br') {
-        bodyStream = res.pipe(zlib.createBrotliDecompress())
-        resHeaders.delete('content-encoding')
-        resHeaders.delete('content-length')
-      }
-
-      const webStream = Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>
-      resolve(new Response(webStream, { status, statusText: res.statusMessage ?? '', headers: resHeaders }))
     })
 
     if (params.body && params.body.length > 0) {
@@ -184,9 +275,9 @@ export function createSafeUserFetch(opts?: SafeUserFetchOptions): typeof fetch {
       throw new BaseURLRejectedError('baseURL 指向内网地址,已拒绝')
     }
 
-    // 单测 monkeypatch 了 globalThis.fetch(且未显式注入 lookup/rejectUnauthorized)时,
+    // 单测 monkeypatch 了 globalThis.fetch(且未显式注入 lookup)时,
     // 运行时动态调用 globalThis.fetch 以兼容外部单测对出站请求的拦截断言。
-    if (!opts?.lookup && opts?.rejectUnauthorized === undefined && globalThis.fetch !== NATIVE_FETCH) {
+    if (!opts?.lookup && globalThis.fetch !== NATIVE_FETCH) {
       await assertPublicBaseURL(rawUrl)
       let res: Response
       try {
@@ -218,7 +309,7 @@ export function createSafeUserFetch(opts?: SafeUserFetchOptions): typeof fetch {
       body,
       signal: reqObj.signal,
       lookup: opts?.lookup ?? defaultLookup,
-      rejectUnauthorized: opts?.rejectUnauthorized,
+      maxResponseBytes: opts?.maxResponseBytes,
     })
   } as typeof fetch
 }

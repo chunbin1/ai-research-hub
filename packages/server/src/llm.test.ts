@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import http from 'node:http'
+import zlib from 'node:zlib'
 import {
   withModelFallback,
   isQuotaError,
@@ -7,6 +9,7 @@ import {
   serverLLMConfig,
   createSafeUserFetch,
   probeLLMConfig,
+  wrapUpstreamResponse,
 } from './llm.ts'
 import { BaseURLRejectedError } from './services/providerPresets.ts'
 import Database from 'better-sqlite3'
@@ -268,4 +271,138 @@ test('describeLLMError:透出 BaseURLRejectedError 及 cause 中的拒绝原因'
   assert.equal(describeLLMError(direct), 'baseURL 不允许 HTTP 重定向,已拒绝')
   const wrapped = Object.assign(new Error('Connection error.'), { cause: direct })
   assert.equal(describeLLMError(wrapped), 'baseURL 不允许 HTTP 重定向,已拒绝')
+})
+
+/** 启动本地临时 HTTP 服务,把真实 IncomingMessage/ClientRequest 交给 wrapUpstreamResponse 做端到端流生命周期测试 */
+async function withLocalUpstream(
+  handler: http.RequestListener,
+  run: (port: number) => Promise<void>,
+): Promise<void> {
+  const server = http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  try {
+    await run(addr.port)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+function requestWrapped(
+  port: number,
+  opts: { maxResponseBytes?: number; signal?: AbortSignal } = {},
+): Promise<{ req: http.ClientRequest; response: Response }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/', method: 'GET', agent: false })
+    req.on('error', reject)
+    req.on('response', (res) => {
+      try {
+        const response = wrapUpstreamResponse(res, req, opts)
+        resolve({ req, response })
+      } catch (err) {
+        reject(err)
+      }
+    })
+    req.end()
+  })
+}
+
+test('wrapUpstreamResponse:gzip 正常响应解压还原并剥离 content-encoding', async () => {
+  const payload = 'hello gzipped stream 研报内容'
+  await withLocalUpstream((_req, res) => {
+    const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'))
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' })
+    res.end(gz)
+  }, async (port) => {
+    const { response } = await requestWrapped(port, { maxResponseBytes: 1024 })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-encoding'), null)
+    assert.equal(await response.text(), payload)
+  })
+})
+
+test('wrapUpstreamResponse:gzip 压缩炸弹超过体积上限时安全抛错并销毁底层请求(防 OOM)', async () => {
+  // 200 KiB 零字节 gzip 后仅几百字节,远超 maxResponseBytes=4096 限制
+  const bomb = zlib.gzipSync(Buffer.alloc(200 * 1024, 0x41))
+  await withLocalUpstream((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' })
+    res.end(bomb)
+  }, async (port) => {
+    const { req, response } = await requestWrapped(port, { maxResponseBytes: 4096 })
+    await assert.rejects(
+      () => response.text(),
+      (err: unknown) => err instanceof BaseURLRejectedError && /体积超出限制/.test(err.message),
+    )
+    assert.equal(req.destroyed, true, '超限中止后应立即销毁底层请求')
+  })
+})
+
+test('wrapUpstreamResponse:gzip 流中途遭遇上游 TCP 断连时迅速报错,不挂起不击穿进程', async () => {
+  await withLocalUpstream((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' })
+    const gz = zlib.createGzip()
+    gz.pipe(res)
+    gz.write('data: {"choices":[{"delta":{"content":"part1"}}]}\n\n')
+    gz.flush(() => {
+      // 不调用 gz.end(),直接强拆 TCP 连接模拟上游崩溃/ECONNRESET
+      res.socket?.destroy()
+    })
+  }, async (port) => {
+    const { response } = await requestWrapped(port)
+    await assert.rejects(
+      () => response.text(),
+      (err: unknown) => err instanceof Error,
+    )
+  })
+})
+
+test('wrapUpstreamResponse:gzip 流中途触发 AbortSignal 时立即中止流并销毁底层请求', async () => {
+  let serverRes: http.ServerResponse | null = null
+  await withLocalUpstream((_req, res) => {
+    serverRes = res
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' })
+    const gz = zlib.createGzip()
+    gz.pipe(res)
+    gz.write('data: first-chunk\n\n')
+    gz.flush()
+    // 故意保持长连接不结束,等待客户端主动 abort
+  }, async (port) => {
+    const ac = new AbortController()
+    const { req, response } = await requestWrapped(port, { signal: ac.signal })
+    const reader = response.body!.getReader()
+    const first = await reader.read()
+    assert.equal(first.done, false)
+
+    // 读取首块后主动 abort,下一次 read 必须迅速 reject 而不是永久挂起
+    ac.abort(new DOMException('client gone', 'AbortError'))
+    await assert.rejects(() => reader.read())
+    assert.equal(req.destroyed, true)
+    serverRes?.destroy()
+  })
+})
+
+test('wrapUpstreamResponse:消费者提前 cancel 流(如 probeLLMConfig 首块 break)时销毁底层 req 释放连接', async () => {
+  let serverClosed = false
+  let serverRes: http.ServerResponse | null = null
+  await withLocalUpstream((_req, res) => {
+    serverRes = res
+    res.on('close', () => { serverClosed = true })
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' })
+    const gz = zlib.createGzip()
+    gz.pipe(res)
+    gz.write('data: chunk-1\n\n')
+    gz.flush()
+  }, async (port) => {
+    const { req, response } = await requestWrapped(port)
+    const reader = response.body!.getReader()
+    const first = await reader.read()
+    assert.equal(first.done, false)
+
+    await reader.cancel()
+    await new Promise(r => setTimeout(r, 30))
+    assert.equal(req.destroyed, true, 'webStream cancel 后必须销毁底层 ClientRequest')
+    assert.equal(serverClosed, true, '底层连接关闭后服务端应收到 close')
+    serverRes?.destroy()
+  })
 })
